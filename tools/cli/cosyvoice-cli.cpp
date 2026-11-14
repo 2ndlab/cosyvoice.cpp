@@ -888,45 +888,28 @@ static void print_tts_runtime_info(
 
     print_section_title("Model");
     print_kv_line_u32("sample_rate", sample_rate);
-    {
-        char buf[160];
-        snprintf(buf, sizeof(buf), "requested: %d, actual: %d (%s)",
+    print_kv_line_string("diffusion_steps",
+        std::format("requested: {}, actual: {} ({})",
             options.diffusion_steps,
             cosyvoice_get_diffusion_steps(ctx),
-            options.diffusion_steps > 0 ? "cli override" : "default");
-        print_kv_line_string("diffusion_steps", buf);
-    }
+            options.diffusion_steps > 0 ? "cli override" : "default").c_str());
     if (!options.interactive)
         if (!options.seed.empty())
-        {
-            char buf[64];
-            snprintf(buf, sizeof(buf), "%u (--seed)", context_params.seed);
-            print_kv_line_string("seed", buf);
-        }
+            print_kv_line_string("seed", std::format("{} (--seed)", context_params.seed).c_str());
         else
-        {
-            char buf[64];
-            snprintf(buf, sizeof(buf), "%u (random)", context_params.seed);
-            print_kv_line_string("seed", buf);
-        }
+            print_kv_line_string("seed", std::format("{} (random)", context_params.seed).c_str());
     print_kv_line_string("strict_seed", enabled_to_string(options.strict_seed));
-    {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "requested: %s, actual: %s (%s)",
-            kv_cache_type_to_string(options.llm_kv_cache_type).c_str(),
-            kv_cache_type_to_string(context_params.llm_kv_cache_type).c_str(),
-            options.has_llm_kv_cache_type ? "cli override" : "default");
-        print_kv_line_string("llm_kv_cache_type", buf);
-    }
+    print_kv_line_string("llm_kv_cache_type",
+        std::format("requested: {}, actual: {} ({})",
+            kv_cache_type_to_string(options.llm_kv_cache_type),
+            kv_cache_type_to_string(context_params.llm_kv_cache_type),
+            options.has_llm_kv_cache_type ? "cli override" : "default").c_str());
     if (options.interactive)
     {
-        {
-            char buf[256];
-            snprintf(buf, sizeof(buf), "requested: %s (%s)",
-                kv_cache_type_to_string(options.dit_kv_cache_type).c_str(),
-                options.has_dit_kv_cache_type ? "cli override" : "default");
-            print_kv_line_string("dit_kv_cache_type", buf);
-        }
+        print_kv_line_string("dit_kv_cache_type",
+            std::format("requested: {} ({})",
+                kv_cache_type_to_string(options.dit_kv_cache_type),
+                options.has_dit_kv_cache_type ? "cli override" : "default").c_str());
         print_kv_line_u32("chunk_tokens", cosyvoice_get_chunk_tokens(ctx));
     }
     print_kv_line_string("buffer_policy", inference_buffer_policy_to_string(context_params.inference_buffer_policy));
@@ -1268,6 +1251,8 @@ static void run_interactive_loop(
 
         std::chrono::steady_clock::time_point gen_start;
         std::chrono::steady_clock::time_point gen_end;
+        double latency_ms = -1.0;
+        const char* latency_label = "total";
 
 #ifndef COSYVOICE_CLI_NO_PLAYBACK
         if (streaming)
@@ -1278,6 +1263,8 @@ static void run_interactive_loop(
                 uint32_t sample_rate;
                 uint32_t cursor = 0;
                 std::mutex mutex;
+                bool first_packet_seen = false;
+                std::chrono::steady_clock::time_point first_packet_time;
             };
             stream_play_state play_state{ &entry, sample_rate };
 
@@ -1285,6 +1272,11 @@ static void run_interactive_loop(
             {
                 auto state = static_cast<stream_play_state*>(user_data);
                 std::lock_guard<std::mutex> lock(state->mutex);
+                if (!state->first_packet_seen)
+                {
+                    state->first_packet_seen = true;
+                    state->first_packet_time = std::chrono::steady_clock::now();
+                }
                 state->entry->pcm.insert(state->entry->pcm.end(), audio, audio + n_samples);
                 return !is_playback_interrupted();
             };
@@ -1335,6 +1327,12 @@ static void run_interactive_loop(
                     print_error_log("Error: TTS streaming generation failed.\n");
                 continue;
             }
+
+            if (play_state.first_packet_seen)
+            {
+                latency_ms = elapsed_ms(gen_start, play_state.first_packet_time);
+                latency_label = "first-packet";
+            }
         }
         else
 #endif
@@ -1361,6 +1359,8 @@ static void run_interactive_loop(
             }
             entry.pcm.insert(entry.pcm.end(), pcm.data, pcm.data + pcm.length);
             gen_end = std::chrono::steady_clock::now();
+            latency_ms = elapsed_ms(gen_start, gen_end);
+            latency_label = "total";
         }
 
         const auto id = cache.next_id++;
@@ -1369,7 +1369,11 @@ static void run_interactive_loop(
         cache.items.emplace(id, std::move(entry));
         const double elapsed_sec = elapsed_ms(gen_start, gen_end) / 1000.0;
         const double rtf = (duration > 0.0) ? (elapsed_sec / duration) : 0.0;
-        printf("Generated audio %u (%.2fs, rtf=%.2f), seed=%u.\n", cache.last_success_id, duration, rtf, used_seed);
+        if (latency_ms >= 0.0)
+            printf("Generated audio %u (%.2fs, rtf=%.2f, %s=%.1fms), seed=%u.\n",
+                cache.last_success_id, duration, rtf, latency_label, latency_ms, used_seed);
+        else
+            printf("Generated audio %u (%.2fs, rtf=%.2f), seed=%u.\n", cache.last_success_id, duration, rtf, used_seed);
     }
 }
 
