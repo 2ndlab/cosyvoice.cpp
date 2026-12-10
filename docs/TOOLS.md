@@ -1,4 +1,4 @@
-# Tooling Guide
+﻿# Tooling Guide
 
 ## Quantization Tool (`tools/quantize`)
 Executable name: `quantize`
@@ -14,8 +14,11 @@ quantize --help
 ```
 
 Supported quantization types:
-- `F16`, `Q8_0`, `Q6_K`, `Q5_1`, `Q5_K`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `MXFP4`, `Q3_K`, `Q2_K`, `Q2_0`, `Q1_0`
+- `F16`, `Q8_0`, `Q6_K`, `Q5_1`, `Q5_K`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `MXFP4`, `Q3_K`, `Q2_K`, `Q2_0`, `Q1_0`, `F8_E4M3`
+- `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M` (importance-matrix quantization, see [IQ Quantization](#iq-quantization-importance-matrix))
 - `COPY`
+
+`F8_E4M3` weights require a backend with F8 matrix multiplication kernels (CPU and CUDA). Loading an `F8_E4M3` model on a backend without them (for example Metal, Vulkan, or SYCL) fails with an error. `F8_E4M3` stores values without per-block scaling, so small-magnitude weights lose most of their precision; on CosyVoice3-2512 the generated audio collapses to near-silence. Treat it as experimental and prefer `Q8_0`/`Q6_K`.
 
 ### Options
 
@@ -27,6 +30,8 @@ Supported quantization types:
 | `-t, --type <arg>` | Default quantization type |
 | `-c, --custom-string <arg> <arg>` | Custom metadata key-value pair (repeatable) |
 | `-M, --tensor-map <arg>` | JSON file mapping tensor name regex to quantization type |
+| `-I, --imatrix <arg>` | Importance-matrix GGUF file used by IQ quantization types |
+| `-F, --imatrix-format <arg>` | Importance-matrix layout: `native` (default) or `llama` |
 
 ### Tensor Map (Selective Quantization)
 
@@ -61,6 +66,18 @@ Ready-to-use tensor maps are available under `tools/quantize/profiles/`, organiz
 ```
 tools/quantize/profiles/
 └── cosyvoice3-2512/
+    ├── IQ1_M.json
+    ├── IQ1_S.json
+    ├── IQ2_M.json
+    ├── IQ2_S.json
+    ├── IQ2_XXS.json
+    ├── IQ2_XS.json
+    ├── IQ3_M.json
+    ├── IQ3_S.json
+    ├── IQ3_XS.json
+    ├── IQ3_XXS.json
+    ├── IQ4_NL.json
+    ├── IQ4_XS.json
     ├── Q2_K.json
     ├── Q2_K_L.json
     ├── Q3_K_M.json
@@ -71,12 +88,112 @@ tools/quantize/profiles/
     └── Q5_K_S.json
 ```
 
+The `IQ*` profiles are meant to be combined with `-I imatrix.gguf`. `IQ3_XXS` is the recommended
+starting point; the `IQ1_*`/`IQ2_*` profiles are experimental and can noticeably degrade speech quality.
+
+Use each profile together with `-t` naming its main type (e.g. `-t Q4_K` with `Q4_K_S.json`, `-t IQ3_XXS`
+with `IQ3_XXS.json`): matrices not listed in the profile default to that type, mirroring llama.cpp's
+`MOSTLY_*` presets. The exception is `IQ2_S.json`, which pairs with `-t IQ2_XS` — as in llama.cpp, the
+`IQ2_S` preset defaults to `IQ2_XS` and no `IQ2_S` tensor appears in the result. Likewise, pair
+`IQ2_M.json` with `-t IQ2_S`, and `IQ3_XS.json`/`IQ3_M.json` with `-t IQ3_S`.
+
 Example:
 ```bash
 quantize -f model.gguf -o model-q4_k_s.gguf -t Q4_K -M tools/quantize/profiles/cosyvoice3-2512/Q4_K_S.json
 ```
 
+#### IQ Quantization (Importance Matrix)
+
+`IQ1_*`/`IQ2_*`/`IQ3_*` types need an importance matrix: per-weight statistics of the activation magnitudes collected from a calibration run. `IQ4_*` types work without one.
+
+Collect the matrix with the [importance matrix tool](#importance-matrix-tool-toolsimatrix), then pass it with `-I/--imatrix`:
+
+```bash
+cosyvoice-imatrix -m model.gguf -p prompt_speech.gguf -F calibration.txt -o imatrix.gguf
+quantize -f model.gguf -o model-iq3_xxs.gguf -t IQ3_XXS \
+  -M tools/quantize/profiles/cosyvoice3-2512/IQ3_XXS.json -I imatrix.gguf
+```
+
+Notes:
+- Quantizing a tensor to `IQ1_*`/`IQ2_*`/`IQ3_*` without statistics for that tensor is an error.
+- Tensors whose row length is not a multiple of the 256-value IQ block size fall back to `IQ4_NL`, and then to `F16`; each rollback is reported.
+
+#### Generic GGUF and llama.cpp compatibility
+
+`quantize` is a generic GGUF quantizer: any standard GGUF model whose tensors to quantize are F32 can be quantized, including models produced for llama.cpp. Only the bundled tensor maps under `profiles/` are model-specific.
+
+Two importance-matrix layouts exist:
+
+- `native` (default): one F32 tensor per weight, named exactly like the model tensor, shape `[n_columns, 2]` (row 0 = sums of squared activations, row 1 = row counts). This is the layout written by `cosyvoice-imatrix`.
+- `llama`: llama.cpp's layout, `<name>.in_sum2` and `<name>.counts` tensors per weight. Read it with `-F/--imatrix-format llama` when using an importance matrix produced by `llama-imatrix`.
+
+The layouts are not interchangeable, and `cosyvoice-imatrix` always writes `native`: the `.in_sum2` suffix would push the longest CosyVoice3-2512 tensor names past ggml's 64-byte tensor-name limit.
+
 Custom metadata strings are supported with repeated `-c/--custom-string`.
+
+## Importance Matrix Tool (`tools/imatrix`)
+Executable name: `cosyvoice-imatrix`
+
+Collects per-tensor activation statistics for IQ quantization and writes them to a GGUF importance matrix.
+
+Full-pipeline collection (LLM and Flow/DiT statistics):
+
+```bash
+cosyvoice-imatrix -m model.gguf -p prompt_speech.gguf -F calibration.txt -o imatrix.gguf
+```
+
+Full-pipeline collection from a mixed-mode corpus:
+
+```bash
+cosyvoice-imatrix -m model.gguf -p prompt_speech.gguf -C corpus.tsv -o imatrix.gguf
+```
+
+Fast LLM-only collection (no Flow/DiT statistics):
+
+```bash
+cosyvoice-imatrix -m model.gguf -F calibration.txt --llm-only -o imatrix-llm.gguf
+```
+
+### Options
+
+| Option | Description |
+|--------|-------------|
+| `-h, --help` | Show help message |
+| `-m, --model <arg>` | Input F32 GGUF model file path |
+| `-o, --output-file <arg>` | Output importance-matrix GGUF file path. Default: `imatrix.gguf` |
+| `-b, --backend <arg>` | GGML backend name. Default: `auto` (best available) |
+| `-t, --threads <arg>` | CPU threads for the backend. Default: `4` |
+| `-s, --seed <arg>` | Sampler and noise generator seed. Default: `42` |
+| `-T, --text <arg>` | Zero-shot calibration text (repeatable) |
+| `-F, --text-file <arg>` | Calibration text file, one zero-shot sample per non-empty line (repeatable) |
+| `-C, --corpus-file <arg>` | Mixed-mode calibration corpus (repeatable). TSV lines: `zs<TAB>text`, `xl<TAB>text` or `instr<TAB>instruction<TAB>text`; UTF-8, `#` comments allowed |
+| `-p, --prompt-speech <arg>` | Prompt speech GGUF file path. Required unless `--llm-only` is given |
+| `-l, --llm-only` | Collect only LLM statistics through fast prefill passes |
+| `-c, --chunk-size <arg>` | Tokens per LLM prefill chunk in `--llm-only` mode. Default: the context batch size |
+| `-n, --max-new-tokens <arg>` | Cap on generated speech tokens per sample in full mode (`0` = no cap). Default: `400` |
+
+### Corpus file format
+
+`-C/--corpus-file` assigns a mode per sample, mirroring the high-level TTS behavior:
+
+- `zs<TAB>text`: zero-shot (prompt text and prompt speech tokens are used).
+- `xl<TAB>text`: cross-lingual (prompt text and prompt speech tokens are dropped; the prompt voice is kept).
+- `instr<TAB>instruction<TAB>text`: instruct (the model's instruction prefix plus `instruction` are used).
+- Empty lines and lines starting with `#` are ignored. Files must be UTF-8 (BOM optional, LF/CRLF both work).
+
+A multilingual corpus for CosyVoice3-2512 lives under `tools/imatrix/calibration/cosyvoice3-2512/`
+(`zh_cn`, `zh_hk`, `zh_tw`, `en`, `ja`, `ko`, `de`, `es`, `fr`, `it`, `ru`, `mixed`, `instruct`).
+These samples are intended for a zh-CN `prompt_speech.gguf` generated from the upstream CosyVoice
+zero-shot example (Chinese audio `asset/zero_shot_prompt.wav` plus its transcript) by running the
+frontend (`--frontend-only` / `--prompt-speech-output`); it is not shipped with the model.
+Chinese samples (including the traditional Hong Kong and Taiwan ones) use `zs`, other languages and
+non-Chinese mixed samples use `xl`, and `instruct` samples use the same voice with instructions.
+
+### Notes
+
+- `--llm-only` is much faster but yields no Flow/DiT statistics; quantizing those tensors to `IQ1_*`/`IQ2_*`/`IQ3_*` then fails.
+- More and representative calibration text improves IQ quality; use text in the same language(s) as the target speech.
+- `-F` and `-C` files are read as UTF-8 with no transcoding; convert GBK/UTF-16 corpora first.
 
 ## Server Tool (`tools/server`)
 Executable name: `cosyvoice-server`
@@ -132,7 +249,7 @@ The WebUI provides a modern single-page application with the following capabilit
 #### Model Management
 - **Load a model** at runtime: enter a `.gguf` file path, select backend and threads, then click "Load Model".
 - **Unload a model**: releases the model from memory without restarting the server; if a generation is running it is stopped first and in-flight requests are awaited.
-- **Parameter configuration**: LLM/DiT KV cache types, buffer policy, max LLM length, flash attention toggles, DiT KV cache slots — configurable before loading.
+- **Parameter configuration**: LLM/DiT KV cache types, buffer policy, max LLM length, flash attention and weight fusion toggles, DiT KV cache slots — configurable before loading.
 - **Strict seed mode**: toggle strict seed following (identical audio for the same sampler seed) in the Advanced Model Config panel before loading; reflects the effective `--strict-seed` server value and takes effect on the next model load.
 - **Dynamic backend selection**: queries available GGML backends at startup (Auto / CPU / CUDA / Vulkan / Metal).
 
@@ -212,9 +329,11 @@ If provided at startup, the WebUI pre-populates the frontend configuration field
 |--------|-------------|
 | `--max-llm-len <value>` | Maximum LLM sequence length. Default: `4096`. |
 | `--threads, -j <value>` | CPU thread count. Default: `0` (hardware concurrency). |
+| `--memory-pool <size>` | Preallocate the process-wide C++ container pool. Accepts bytes or a `K`/`M`/`G` suffix (e.g. `64MiB`); `0` disables. Default: `0` (or `COSYVOICE_MEMORY_POOL_BYTES`, which takes precedence when valid). |
+| `--sched-reserve <frames\|auto\|off>` | Pre-reserve the Flow scheduler and intermediate buffers at model load for a worst-case mel length. `auto`/`0` derives `n_max_seq * token_mel_ratio`; `N > 0` is clamped to that maximum; `off` disables. Default: `auto` in API mode, off in WebUI mode (or `COSYVOICE_SCHED_RESERVE`, which takes precedence when valid). The model fails to load if the reservation cannot fit. Skipped when a DiT KV cache is configured. When active, the startup banner reports the resolved frame count and estimated MiB per worker. |
 | `--inference-buffer-policy <shared\|balanced\|dedicated>` | Inference buffer policy. Default: `dedicated`. |
-| `--llm-kv-cache-type <f32\|f16\|q8_0\|q5_1\|q5_0\|q4_1\|q4_0\|k=<type>,v=<type>[,fallback=<type>]>` | LLM KV cache type. Single type (e.g. `q8_0`) uses the same format for K and V. Default: `k=q8_0,v=q4_0,fallback=q8_0`. |
-| `--dit-kv-cache-type <f32\|f16\|q8_0\|q5_1\|q5_0\|q4_1\|q4_0\|k=<type>,v=<type>[,fallback=<type>]>` | DiT (flow matching) KV cache type. Same format as LLM KV cache. Default: `k=q8_0,v=q4_0,fallback=q8_0`. |
+| `--llm-kv-cache-type <f32\|f16\|bf16\|f8_e4m3\|q8_0\|q5_1\|q5_0\|q4_1\|q4_0\|k=<type>,v=<type>[,fallback=<type>]>` | LLM KV cache type. Single type (e.g. `q8_0`) uses the same format for K and V. Default: `k=q8_0,v=q4_0,fallback=q8_0`. |
+| `--dit-kv-cache-type <f32\|f16\|bf16\|f8_e4m3\|q8_0\|q5_1\|q5_0\|q4_1\|q4_0\|k=<type>,v=<type>[,fallback=<type>]>` | DiT (flow matching) KV cache type. Same format as LLM KV cache. Default: `k=q8_0,v=q4_0,fallback=q8_0`. |
 | `--dit-kv-fixed-slots <value>` | Number of fixed (non-offloadable) DiT KV cache slots. Each fixed step gets a dedicated device slot; they map to the tail of the diffusion steps. Default: `0` (disabled). |
 | `--dit-kv-offloadable-slots <value>` | Number of CPU-offloadable DiT KV cache slots. All offloadable steps share a single device scratch slot and copy KV to/from one CPU buffer per slot. Default: `0` (disabled). A value of `1` is normalized to a fixed slot. `fixed + offloadable` is clamped to the diffusion step count. |
 | `--dit-kv-actual-fixed-slots <value>` | Physical device KV slots backing the fixed DiT KV slots. Adjacent fixed steps are grouped and share one cache, reducing resident DiT KV memory. `0` = no sharing (one slot per fixed step); clamped to `[1, --dit-kv-fixed-slots]`. Default: `0`. |
@@ -223,6 +342,8 @@ If provided at startup, the WebUI pre-populates the frontend configuration field
 | `--diffusion-steps <value>` | Number of flow-matching diffusion steps per chunk. `0`/negative uses the model's `decoder.diffusion_steps` metadata (default `10`); clamped to `50`. |
 | `--llm-flash-attn <0\|1>` | Enable/disable LLM flash attention. Default: `1` (enabled). |
 | `--flow-flash-attn <0\|1>` | Enable/disable Flow/DiT flash attention. Default: `1` (enabled). |
+| `--llm-weight-fusion <0\|1>` | Enable/disable LLM attention and gate/up weight fusion. Default: `1` (enabled). |
+| `--dit-weight-fusion <0\|1>` | Enable/disable DiT attention weight fusion. Default: `1` (enabled). |
 | `--stream` | Enable streaming TTS for all requests by default (WebUI and API). |
 | `--chunk-tokens <value>` | Number of tokens per streaming chunk. Smaller chunks → lower first-chunk latency but higher overhead and RTF; larger chunks → lower RTF but higher first-chunk latency. Default: model-defined (varies by model). |
 | `--seed <value>` | Default random seed for the built-in sampler (when request does not provide a seed). |
@@ -320,6 +441,8 @@ Returns server status as JSON:
   "buffer_policy": "dedicated",
   "llm_use_flash_attn": true,
   "flow_use_flash_attn": true,
+  "llm_weight_fusion": true,
+  "dit_weight_fusion": true,
   "model_arch": "cosyvoice3-2512",
   "diffusion_steps": 10,
   "frontend_available": false,
@@ -408,6 +531,8 @@ Returns default model parameters as JSON (field set varies based on loaded model
 {
   "max_llm_len": 4096,
   "strict_seed_mode": true,
+  "default_llm_weight_fusion": true,
+  "default_dit_weight_fusion": true,
   "temperature": 1.0,
   "top_k": 50,
   "top_p": 0.9,
@@ -431,7 +556,7 @@ DiT KV cache defaults are populated from the effective configuration after model
 Loads a model into the server at runtime. JSON body:
 ```json
 {
-  "model_path": "/data/models/cosyvoice-3.gguf",
+  "model": "/data/models/cosyvoice-3.gguf",
   "backend": "auto",
   "n_threads": 8,
   "max_llm_len": 4096,
@@ -440,6 +565,8 @@ Loads a model into the server at runtime. JSON body:
   "v_cache_type": "q4_0",
   "llm_use_flash_attn": true,
   "flow_use_flash_attn": true,
+  "llm_weight_fusion": true,
+  "dit_weight_fusion": true,
   "strict_seed_mode": true,
   "dit_kv_cache_type": "k=q8_0,v=q4_0,fallback=q8_0",
   "dit_kv_fixed_slots": 0,
@@ -454,6 +581,8 @@ Loads a model into the server at runtime. JSON body:
 
 Additional fields:
 - `llm_use_flash_attn`, `flow_use_flash_attn`: `true`/`false` toggles for flash attention.
+- `llm_weight_fusion`, `dit_weight_fusion`: `true`/`false` toggles for attention weight fusion. Default to the server's `--llm-weight-fusion` / `--dit-weight-fusion` values; the load-time values are reported by `GET /status` (`llm_weight_fusion`, `dit_weight_fusion`), while `GET /model/defaults` reports the server defaults as `default_llm_weight_fusion` / `default_dit_weight_fusion`. Fixed at load time — unload and reload the model to change them.
+- Scheduler reservation is not a request field: WebUI model loads inherit the process-wide `--sched-reserve` (or `COSYVOICE_SCHED_RESERVE`) value set at server startup. WebUI mode defaults to no reservation, so pass the option (or a valid `COSYVOICE_SCHED_RESERVE`) to enable it. A load fails and reports an error if the reservation cannot fit. The loaded-model info and `GET /status` report `sched_reserve_frames` and `sched_reserve_mib`, and the server console logs the resolved reservation on load.
 - `strict_seed_mode`: `true`/`false` toggle for strict seed following (identical audio for the same sampler seed). Defaults to the server's `--strict-seed` value; the effective value is reported by `GET /model/defaults` (`strict_seed_mode`) and `GET /status` (`strict_seed`). Fixed at load time — unload and reload the model to change it.
 - `dit_kv_cache_type`: DiT KV cache type (same format as `k_cache_type`).
 - `dit_kv_fixed_slots`: Number of fixed DiT KV cache slots (0 = disabled). Each fixed step gets a dedicated device slot, mapped to the tail of the diffusion steps.
@@ -776,11 +905,13 @@ Core options:
 - `--strict-seed <0|1>`: Strictly guarantee identical audio for the same sampler seed, at the cost of a small extra prefill pass. Disable for a slightly faster prefill (strict seed reproducibility is then no longer guaranteed). Default: `1` (enabled).
 - `--max-llm-len <value>`: Maximum input token count for LLM (`n_max_seq`). Default: `4096`. Must be a positive integer.
 - `--threads, -j <value>`: CPU thread count for model inference. Must be an unsigned 32-bit integer. Default: `0` (use current hardware concurrency).
-- `--llm-kv-cache-type <f32|f16|q8_0|q5_1|q5_0|q4_1|q4_0|k=<type>,v=<type>[,fallback=<type>]>`: LLM KV cache type. Single type (e.g. `q8_0`) uses the same format for K and V. Use separate K/V types (e.g. `k=q8_0,v=q4_0`) for different formats. Default: `k=q8_0,v=q4_0,fallback=q8_0`.
+- `--memory-pool <size>`: Preallocate the process-wide pool for internal C++ containers. Accepts a byte count or a `K`/`M`/`G` binary suffix (e.g. `64MiB`); `0` disables. Default: `0` (or the `COSYVOICE_MEMORY_POOL_BYTES` env var, which takes precedence when valid). Applied when the runtime is initialized (before model load); ignored by `--list-backends` and `--frontend-only`.
+- `--sched-reserve <frames|auto|off>`: Pre-reserve the Flow scheduler and intermediate buffers at model load for a worst-case mel length. `auto`/`0` derives `n_max_seq * token_mel_ratio`; `N > 0` is clamped to that maximum; `off` disables the reservation. Default: off (or the `COSYVOICE_SCHED_RESERVE` env var, which takes precedence when valid). Applied when loading a model; ignored by `--list-backends` and `--frontend-only`. The model fails to load if the reservation cannot fit; the reservation is skipped when a DiT KV cache is configured. When active, the CLI prints a `sched_reserve` line (frames and estimated MiB) in the model info; use `--sched-reserve off` to remove it.
+- `--llm-kv-cache-type <f32|f16|bf16|f8_e4m3|q8_0|q5_1|q5_0|q4_1|q4_0|k=<type>,v=<type>[,fallback=<type>]>`: LLM KV cache type. Single type (e.g. `q8_0`) uses the same format for K and V. Use separate K/V types (e.g. `k=q8_0,v=q4_0`) for different formats. Default: `k=q8_0,v=q4_0,fallback=q8_0`. For 16-bit storage, prefer `f16` (more mantissa bits and wider backend support); use `bf16` only when `f16` overflows on models with very large activations, trading precision for fp32-like range.
 - `--inference-buffer-policy <shared|balanced|dedicated>`: Inference buffer policy. Only effective in interactive mode; non-interactive mode always uses `shared` for minimal memory footprint and fastest single-shot synthesis. Default: `dedicated`.
 - `--mode <zero-shot|instruct|cross-lingual>`: TTS mode. Default: auto-detect from `--instruction`.
 - `--instruction, -i <text>`: Instruction text for instruct mode.
-- `--dit-kv-cache-type <f32|f16|q8_0|q5_1|q5_0|q4_1|q4_0|k=<type>,v=<type>[,fallback=<type>]>`: DiT KV cache type (interactive only). Same format as `--llm-kv-cache-type`. Default: `k=q8_0,v=q4_0,fallback=q8_0`.
+- `--dit-kv-cache-type <f32|f16|bf16|f8_e4m3|q8_0|q5_1|q5_0|q4_1|q4_0|k=<type>,v=<type>[,fallback=<type>]>`: DiT KV cache type (interactive only). Same format as `--llm-kv-cache-type`. Default: `k=q8_0,v=q4_0,fallback=q8_0`.
 - `--dit-kv-fixed-slots <value>`: Number of fixed (non-offloadable) DiT KV cache slots (interactive only). Each fixed step occupies a dedicated device slot; fixed steps map to the tail of the diffusion steps. Default: `0` (disabled).
 - `--dit-kv-offloadable-slots <value>`: Number of CPU-offloadable DiT KV cache slots (interactive only). All offloadable steps share a single device scratch slot and copy KV to/from one CPU buffer per slot. Default: `0` (disabled). A value of `1` is normalized to a fixed slot; `fixed + offloadable` is clamped to the diffusion step count.
 - `--dit-kv-actual-fixed-slots <value>`: Physical device KV slots backing the fixed DiT KV slots (interactive only). Adjacent fixed steps are grouped and share one cache, reducing resident DiT KV memory. `0` = no sharing (one slot per fixed step); clamped to `[1, --dit-kv-fixed-slots]`. Default: `0`.
@@ -791,6 +922,8 @@ Core options:
 - `--chunk-tokens <value>`: Tokens per streaming chunk (interactive only). Smaller chunks → lower first-chunk latency but higher overhead and RTF; larger chunks → lower RTF but higher first-chunk latency. Default: model-defined.
 - `--llm-flash-attn <0|1>`: Enable/disable LLM flash attention. Default: `1` (enabled).
 - `--flow-flash-attn <0|1>`: Enable/disable Flow/DiT flash attention. Default: `1` (enabled).
+- `--llm-weight-fusion <0|1>`: Enable/disable fusion of compatible LLM attention q/k/v and gate/up weights. Default: `1` (enabled). Only applied when loading a model; ignored by `--frontend-only` and `--list-backends`. Fusion is skipped for in-place CPU loads; see `COSYVOICE_NO_MMAP_ZEROCOPY`. `COSYVOICE_LLM_WEIGHT_FUSION=0` still force-disables it.
+- `--dit-weight-fusion <0|1>`: Enable/disable fusion of compatible DiT attention q/k/v weights. Default: `1` (enabled). Only applied when loading a model; ignored by `--frontend-only` and `--list-backends`. Fusion is skipped for in-place CPU loads; see `COSYVOICE_NO_MMAP_ZEROCOPY`. `COSYVOICE_DIT_WEIGHT_FUSION=0` still force-disables it.
 
 Sampling override options:
 - `--temperature <value>`: Sampling temperature, must be `> 0`.
@@ -846,7 +979,7 @@ Required vs optional:
 - Required for normal TTS: `--model`, `--text`, `--output`, and one prompt source (`--prompt-speech` OR frontend inputs).
 - Required for `--frontend-only`: `--speech-tokenizer`, `--campplus`, audio input, `--prompt-speech-output`.
 - Optional parameters use defaults from CLI or model metadata:
-  - CLI defaults: `--speed=1.0`, `--max-llm-len=4096`, `--threads=0` (hardware concurrency), `--llm-kv-cache-type=k=q8_0,v=q4_0,fallback=q8_0`, `--mode=auto`.
+  - CLI defaults: `--speed=1.0`, `--max-llm-len=4096`, `--threads=0` (hardware concurrency), `--llm-kv-cache-type=k=q8_0,v=q4_0,fallback=q8_0`, `--mode=auto`, `--memory-pool=0` (or `COSYVOICE_MEMORY_POOL_BYTES`), `--sched-reserve=off` (or `COSYVOICE_SCHED_RESERVE`), `--llm-weight-fusion=1`, `--dit-weight-fusion=1`.
   - Sampling defaults (`temperature`, `top_k`, `top_p`, `win_size`, `tau_r`, token/text ratios) come from model config unless overridden by CLI.
 
 ## CLI Quick Reference
@@ -868,6 +1001,8 @@ Required vs optional:
 | `--speed` | `1.0` | CLI |
 | `--max-llm-len` | `4096` | CLI |
 | `--threads` | `0` (hardware concurrency) | CLI |
+| `--memory-pool` | `0` (or `COSYVOICE_MEMORY_POOL_BYTES`) | CLI |
+| `--sched-reserve` | off (or `COSYVOICE_SCHED_RESERVE`) | CLI |
 | `--llm-kv-cache-type` | `k=q8_0,v=q4_0,fallback=q8_0` | CLI |
 | `--inference-buffer-policy` | `dedicated` (interactive) / `shared` (non-interactive) | CLI |
 | `--seed` | random | runtime |
@@ -884,6 +1019,8 @@ Required vs optional:
 | `--diffusion-steps` | `0` (model `decoder.diffusion_steps` metadata, default `10`; max `50`) | CLI |
 | `--llm-flash-attn` | `1` (enabled) | CLI |
 | `--flow-flash-attn` | `1` (enabled) | CLI |
+| `--llm-weight-fusion` | `1` (enabled) | CLI |
+| `--dit-weight-fusion` | `1` (enabled) | CLI |
 | `temperature`, `top_k`, `top_p`, `win_size`, `tau_r`, `min/max_token_text_ratio` | model metadata | model |
 
 ### Typical command templates
@@ -917,5 +1054,9 @@ cosyvoice-cli --model model.gguf --prompt-speech prompt_speech.gguf --interactiv
   - unrecognized mode value: warning, then auto-detect.
 - If frontend is not available (`COSYVOICE_NO_FRONTEND=ON`), `--prompt-speech` is mandatory.
 - In `--frontend-only` mode, `--seed` is accepted but ignored (warning will be printed).
+- In `--frontend-only` mode, `--seed-policy` is accepted but ignored (warning will be printed).
 - In `--frontend-only` mode, `--threads` is accepted but ignored (warning will be printed).
+- In `--frontend-only` mode, `--memory-pool` is accepted but ignored (warning will be printed).
+- In `--frontend-only` mode, `--sched-reserve` is accepted but ignored (warning will be printed).
+- In `--frontend-only` mode, `--llm-weight-fusion` and `--dit-weight-fusion` are accepted but ignored (warning will be printed).
 - In `--frontend-only` mode, sampling override options are accepted but ignored (warning will be printed).

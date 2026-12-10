@@ -1,4 +1,4 @@
-# CosyVoice.cpp
+﻿# CosyVoice.cpp
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
@@ -20,6 +20,7 @@ This project provides:
 - A CLI synthesis tool (`cosyvoice-cli`)
 - An OpenAI Speech-compatible API server with embedded WebUI (`cosyvoice-server`)
 - A GGUF quantization tool (`quantize`)
+- An importance-matrix collection tool for IQ quantization (`cosyvoice-imatrix`)
 
 ## Contents
 - [Features](#features)
@@ -48,8 +49,11 @@ This project provides:
 | **Streaming TTS** | Real-time speech generation with low-latency audio delivery via callback — delivers audio chunks as they are synthesized, before the full utterance completes |
 | **DiT KV Cache** | Reuses attention key/values of already-emitted positions per diffusion step during streaming, so each new chunk computes only its fresh positions — configurable fixed (device), offloadable (CPU), and uncached slot categories to trade memory vs. speed |
 | **Flash Attention** | LLM and Flow flash attention support (`--llm-flash-attn`, `--flow-flash-attn`) for reduced memory and faster inference when the backend supports it |
+| **Memory Pool** | Preallocate a process-wide arena for internal C++ containers (`--memory-pool`, `COSYVOICE_MEMORY_POOL_BYTES`) to reduce allocator overhead under load |
+| **Weight Fusion** | Fuse compatible LLM attention/MLP and DiT attention weights at load time (`--llm-weight-fusion`, `--dit-weight-fusion`) for fewer, larger matrix multiplications |
+| **Scheduler Reservation** | Pre-reserve Flow scheduler and intermediate buffers at model load (`--sched-reserve`, `COSYVOICE_SCHED_RESERVE`) so long streaming requests do not reallocate mid-generation; the model fails early if the reservation cannot fit |
 | **Chunk Tokens Control** | Tune streaming latency vs. overhead tradeoff via `--chunk-tokens` — smaller chunks reduce first-chunk latency, larger chunks reduce RTF |
-| **KV Cache Quantization** | Reduce LLM memory usage via `--llm-kv-cache-type` (f32 / f16 / q8_0 / q5_1 / q4_0 / ...). Supports asymmetric quantization with separate K/V types (e.g. `k=q8_0,v=q4_0`). |
+| **KV Cache Quantization** | Reduce LLM memory usage via `--llm-kv-cache-type` (f32 / f16 / bf16 / f8_e4m3 / q8_0 / ...). Supports asymmetric quantization with separate K/V types (e.g. `k=q8_0,v=q4_0`). |
 | **Prompt Speech Reuse** | Pre-encode reference voice once, reuse across multiple synthesis runs — no ONNX overhead |
 | **Audio Backend Plugins** | Choose MINIAUDIO (default) or FFMPEG for multi-format encoding (WAV, MP3, AAC, FLAC, OPUS, M4A) |
 | **UMA Detection** | Detects unified memory architecture and reports the result (e.g. `uma: yes/no`) for reference; does not alter buffer policy |
@@ -134,7 +138,7 @@ This project supports two equivalent inference paths:
 flowchart TD
     subgraph E2E ["End-to-end (Frontend + TTS)"]
         A["Reference Audio<br/>+ Transcript"] --> B["Frontend (ONNX)<br/>SpeechTokenizer + Campplus"]
-        B --> C["prompt_speech<br/>(voice embedding)"]
+        B --> C["prompt_speech<br/>(encoded prompt-speech features)"]
         C --> D["TTS<br/>(LLM + Flow + HiFT)"]
         E["Target Text"] --> D
         D --> F["Output Audio"]
@@ -147,7 +151,7 @@ flowchart TD
     end
 ```
 
-- **Path 1 (end-to-end)**: Frontend extracts `prompt_speech` from reference audio + transcript, then TTS synthesizes with target text.
+- **Path 1 (end-to-end)**: The frontend encodes the reference audio into `prompt_speech` (speech tokens, speaker embedding, mel features) together with the transcript; TTS then synthesizes with the target text.
   - `zero-shot` mode requires `--prompt-text`; `instruct` and `cross-lingual` modes ignore it.
 - **Path 2 (reuse)**: Run frontend once via `--frontend-only` / `--prompt-speech-output`, then skip it for all subsequent synthesis. This avoids re-running the ONNX model each time.
 

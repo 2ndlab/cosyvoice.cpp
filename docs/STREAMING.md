@@ -1,10 +1,12 @@
-# Streaming TTS, DiT KV Cache & Buffer Policies
+﻿# Streaming TTS, DiT KV Cache & Buffer Policies
 
 ## Streaming TTS
 
 Streaming TTS delivers audio chunks incrementally via a callback function as they are synthesized, without waiting for the full utterance to complete. This enables real-time playback and lower perceived latency.
 
 Streaming is enabled via `--stream` flag on CLI/server. Chunk granularity is controlled by `--chunk-tokens`.
+
+With very small `--chunk-tokens` values, the HiFT vocoder needs at least one full overlap window of mel frames before it can emit audio. Shorter chunks are kept in the streaming cache and rendered with the next chunk, so the first callback can arrive a little later while the output stays continuous.
 
 ## DiT KV Cache
 
@@ -34,14 +36,14 @@ The cache is large, so the default is 0 slots (all 10 steps fully recomputed). W
 
 DiT KV cache parameters are configured via CLI/server `--dit-kv-*` flags (context parameters — on the CLI they apply to interactive/streaming mode):
 
-- `--dit-kv-cache-type`: Storage format for the cache — `f32`/`f16`/`q8_0`/`q5_1`/`q5_0`/`q4_1`/`q4_0`, or asymmetric with separate K and V formats (`k=<type>,v=<type>[,fallback=<type>]`, same style as `--llm-kv-cache-type`).
+- `--dit-kv-cache-type`: Storage format for the cache — `f32`/`f16`/`bf16`/`f8_e4m3`/`q8_0`/`q5_1`/`q5_0`/`q4_1`/`q4_0`, or asymmetric with separate K and V formats (`k=<type>,v=<type>[,fallback=<type>]`, same style as `--llm-kv-cache-type`).
 - `--dit-kv-fixed-slots`: Number of device-resident slots. Default: `0`.
 - `--dit-kv-offloadable-slots`: Number of CPU-offloadable slots. Default: `0`.
 - `--dit-kv-actual-fixed-slots`: Physical device slots backing the fixed slots (adjacent steps share one). `0` = no sharing. Default: `0`.
 - `--dit-kv-actual-offloadable-slots`: Physical CPU buffers backing the offloadable slots (adjacent steps share one). `0` = no sharing. Default: `0`.
 - `--dit-kv-cache-length`: Maximum sequence positions kept in the cache. Default: `0` = max LLM length × 10.
 
-The number of diffusion steps is read from the model's `decoder.diffusion_steps` GGUF metadata (defaulting to 10 when absent). It can be overridden at load time via `cosyvoice_context_params_v4_t::diffusion_steps` — `--diffusion-steps` on the CLI/server (pass `<= 0` to keep the metadata value); any value is clamped to the runtime maximum of 50. Query the effective count with `cosyvoice_get_diffusion_steps()`.
+The number of diffusion steps is read from the model's `decoder.diffusion_steps` GGUF metadata (defaulting to 10 when absent). It can be overridden at load time via `cosyvoice_model_params_t::diffusion_steps` — `--diffusion-steps` on the CLI/server (pass `<= 0` to keep the metadata value); any value is clamped to the runtime maximum of 50. Query the effective count with `cosyvoice_get_diffusion_steps()`.
 
 Suggested starting points (10 diffusion steps total):
 
@@ -61,4 +63,4 @@ The inference engine uses a buffer policy that controls how intermediate tensors
 - `balanced`: Like `shared`, but offloads reusable LLM KV cache to CPU after LLM inference completes.
 - `dedicated`: Fully independent buffers. LLM KV cache persists on device and can be reused quickly across steps — recommended for streaming.
 
-The buffer policy is a context parameter, configurable via `cosyvoice_context_params_v4_t` (`--inference-buffer-policy` on the CLI/server / WebUI).
+The buffer policy is a context parameter, configurable via `cosyvoice_model_params_t` (`--inference-buffer-policy` on the CLI/server / WebUI).

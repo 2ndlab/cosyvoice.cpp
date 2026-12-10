@@ -1,16 +1,32 @@
-#include "cosyvoice-internal.h"
+﻿#include "cosyvoice-internal.h"
 #include "cosyvoice-tokenizer.h"
 #include "cosyvoice-model.h"
 #include "cosyvoice-loader.h"
 #include "common.h"
 
 #include <ggml-backend.h>
+#include "ggml-version.h"
+#include "cosyvoice-build-info.h"
 
+#ifndef COSYVOICE_BUILD_CONFIG
+    #define COSYVOICE_BUILD_CONFIG "unknown"
+#endif
+
+#include <charconv>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <random>
 #include <format>
+#include <mutex>
+#include <string_view>
+#include <system_error>
 #include <thread>
+
+static_assert(COSYVOICE_TARGET_VERSION == COSYVOICE_VERSION,
+    "COSYVOICE_TARGET_VERSION must match the version in include/cosyvoice.h");
 
 uint32_t cosyvoice_generate_random_seed()
 {
@@ -25,6 +41,43 @@ uint32_t cosyvoice_generate_random_seed()
     std::uniform_int_distribution<uint32_t> dist(0, UINT32_MAX);
     gen.seed(dist(gen) ^ gen() ^ seed);
     return dist(gen);
+}
+
+uint32_t cosyvoice_get_version()
+{
+    return COSYVOICE_VERSION;
+}
+
+const char* cosyvoice_get_version_string()
+{
+    return EXPAND_AND_STRINGIFY(COSYVOICE_VERSION_MAJOR) "."
+           EXPAND_AND_STRINGIFY(COSYVOICE_VERSION_MINOR) "."
+           EXPAND_AND_STRINGIFY(COSYVOICE_VERSION_PATCH);
+}
+
+uint32_t cosyvoice_get_target_version()
+{
+    return COSYVOICE_TARGET_VERSION;
+}
+
+const char* cosyvoice_get_build_commit()
+{
+    return COSYVOICE_BUILD_COMMIT;
+}
+
+const char* cosyvoice_get_build_platform()
+{
+    return COSYVOICE_BUILD_PLATFORM;
+}
+
+const char* cosyvoice_get_build_compiler()
+{
+    return COSYVOICE_BUILD_COMPILER;
+}
+
+const char* cosyvoice_get_build_config()
+{
+    return COSYVOICE_BUILD_CONFIG;
 }
 
 use_count_guard::use_count_guard(cosyvoice_model* model) : worker(model->worker)
@@ -68,13 +121,18 @@ static void debug_output(const char* text)
     }
     if (has_utf8)
     {
-        int cchWideChar = MultiByteToWideChar(CP_UTF8, 0, text, cbMultiByte, nullptr, 0);
-        auto OutputString = std::make_unique<WCHAR[]>(cchWideChar);
-        MultiByteToWideChar(CP_UTF8, 0, text, cbMultiByte, OutputString.get(), cchWideChar);
-        OutputDebugStringW(OutputString.get());
+        const int cchWideChar = MultiByteToWideChar(CP_UTF8, 0, text, cbMultiByte, nullptr, 0);
+        if (cchWideChar > 0)
+        {
+            wstring output(static_cast<size_t>(cchWideChar), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, 0, text, cbMultiByte, output.data(), cchWideChar) == cchWideChar)
+            {
+                OutputDebugStringW(output.c_str());
+                return;
+            }
+        }
     }
-    else
-        OutputDebugStringA(text);
+    OutputDebugStringA(text);
 }
 #else
 static inline void debug_output(const char* text) {}
@@ -87,132 +145,334 @@ struct cosyvoice_internal_context : cosyvoice_context
 
 struct cosyvoice_context_3 : cosyvoice_internal_context, cosyvoice_tokenizer, cosyvoice_model_3
 {
-    cosyvoice_context_3(const cosyvoice_context_params_v4_cpp& params, ggml_backend_t backend) :
+    cosyvoice_context_3(const cosyvoice_model_params_t& params, ggml_backend_t backend) :
         cosyvoice_model_3(backend, params) {}
 };
 
-void cosyvoice_init_backend()
+namespace
 {
-    ggml_time_init();
-    ggml_log_set(cosyvoice_log_callback_default, nullptr);
+    constexpr std::size_t kRuntimeParamsSizes[] = {
+        sizeof(cosyvoice_runtime_params_t)
+    };
 
-    ggml_init_params params{};
-    ggml_context* ctx = ggml_init(params);
-    ggml_free(ctx);
+    bool known_runtime_params_size(std::size_t size)
+    {
+        for (const auto known : kRuntimeParamsSizes)
+            if (size == known)
+                return true;
+        return false;
+    }
+
+    constexpr std::size_t kModelParamsSizes[] = { sizeof(cosyvoice_model_params_t) };
+
+    bool known_model_params_size(std::size_t size)
+    {
+        for (const auto known : kModelParamsSizes)
+            if (size == known)
+                return true;
+        return false;
+    }
+
+    bool parse_ggml_version_major(const char* version, uint32_t& major)
+    {
+        if (!version)
+            return false;
+
+        std::string_view view(version);
+        if (!view.empty() && (view.front() == 'v' || view.front() == 'V'))
+            view.remove_prefix(1);
+
+        uint32_t parsed = 0;
+        const auto* first = view.data();
+        const auto* last = view.data() + view.size();
+        const auto [ptr, ec] = std::from_chars(first, last, parsed);
+        if (ec != std::errc{} || ptr == first)
+            return false;
+
+        major = parsed;
+        return true;
+    }
+
+    std::mutex g_runtime_init_mutex;
+    bool g_runtime_initialized = false;
 }
 
-void cosyvoice_init_backend_from_path(const char* dir_path)
+bool cosyvoice_init_default_model_params(cosyvoice_model_params_t* params, size_t params_size)
 {
-    ggml_backend_load_all_from_path(dir_path);
-    cosyvoice_init_backend();
+    if (!params)
+        return false;
+
+    if (!known_model_params_size(params_size))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            "ignoring cosyvoice_init_default_model_params: unknown params struct size {}.\n",
+            params_size).c_str());
+        return false;
+    }
+
+    cosyvoice_model_params_t defaults = {};
+    defaults.strict_seed_mode = true;
+    defaults.llm_use_flash_attn = true;
+    defaults.flow_use_flash_attn = true;
+    defaults.llm_kv_cache_type = COSYVOICE_KV_CACHE_TYPE_Q8_0;
+    defaults.llm_allow_kv_cache_fallback = true;
+    defaults.llm_weight_fusion = true;
+    defaults.dit_weight_fusion = true;
+    defaults.inference_buffer_policy = COSYVOICE_INFERENCE_BUFFER_POLICY_DEDICATED;
+    defaults.n_batch = 256;
+    defaults.n_max_seq = COSYVOICE_DEFAULT_LLM_MAX_SEQ_LEN;
+    defaults.seed = cosyvoice_generate_random_seed();
+    defaults.builtin_sampler_rng_policy = COSYVOICE_BUILTIN_SAMPLER_RNG_POLICY_RESET_PER_SESSION;
+    defaults.sampler = nullptr;
+    defaults.sampler_ctx = nullptr;
+    defaults.n_workers = 1;
+    defaults.dit_kv_cache_type = COSYVOICE_MAKE_SEPARATE_KV_CACHE(
+        COSYVOICE_KV_CACHE_TYPE_Q8_0, COSYVOICE_KV_CACHE_TYPE_Q4_0, COSYVOICE_KV_CACHE_TYPE_Q8_0);
+    defaults.dit_allow_kv_cache_fallback = true;
+    defaults.dit_kv_fixed_slots = 0;
+    defaults.dit_kv_offloadable_slots = 0;
+    defaults.dit_kv_cache_length = 0;
+    defaults.diffusion_steps = 0;
+    defaults.dit_kv_actual_fixed_slots = 0;
+    defaults.dit_kv_actual_offloadable_slots = 0;
+    defaults.sched_reserve_frames = 0;
+
+    std::memcpy(params, &defaults, params_size);
+    return true;
+}
+
+bool cosyvoice_init_runtime(const cosyvoice_runtime_params_t* params, size_t params_size)
+{
+    std::lock_guard lock(g_runtime_init_mutex);
+
+    ggml_log_set(cosyvoice_log_callback_default, nullptr);
+
+    if (params && !known_runtime_params_size(params_size))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            "memory pool: ignoring cosyvoice_init_runtime: unknown params struct size {}.\n",
+            params_size).c_str());
+        return false;
+    }
+
+    if (g_runtime_initialized)
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, "memory pool: runtime is already initialized.\n");
+        return false;
+    }
+
+#ifdef GGML_VERSION_MAJOR
+    constexpr uint32_t compiled_ggml_major = GGML_VERSION_MAJOR;
+#else
+    uint32_t compiled_ggml_major = 0;
+    if (!parse_ggml_version_major(GGML_VERSION, compiled_ggml_major))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            "ggml: ignoring cosyvoice_init_runtime: cannot parse compiled GGML_VERSION \"{}\"\n",
+            GGML_VERSION).c_str());
+        return false;
+    }
+#endif
+
+    uint32_t runtime_ggml_major = 0;
+    const char* runtime_ggml_version = ggml_version();
+    if (!parse_ggml_version_major(runtime_ggml_version, runtime_ggml_major)
+        || compiled_ggml_major != runtime_ggml_major)
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            "ggml: ignoring cosyvoice_init_runtime: version mismatch (compiled major {}, runtime major {}, compiled \"{}\", runtime \"{}\")\n",
+            compiled_ggml_major, runtime_ggml_major,
+            GGML_VERSION, runtime_ggml_version ? runtime_ggml_version : "<null>").c_str());
+        return false;
+    }
+
+    const char* backend_path = nullptr;
+    uint64_t requested_bytes = 0;
+    if (params)
+    {
+        requested_bytes = params->memory_pool_bytes;
+        if (params_size >= offsetof(cosyvoice_runtime_params_t, backend_path) + sizeof(params->backend_path))
+            backend_path = params->backend_path;
+    }
+
+    g_runtime_initialized = true;
+
+    if (backend_path != COSYVOICE_BACKEND_PATH_SKIP)
+        ggml_backend_load_all_from_path(backend_path);
+    ggml_time_init();
+
+    ggml_init_params init_params{};
+    ggml_context* ctx = ggml_init(init_params);
+    ggml_free(ctx);
+
+    return cosyvoice_memory_pool_configure(requested_bytes);
 }
 
 void cosyvoice_log_callback_default(ggml_log_level level, const char* text, void* user_data)
 {
+#ifdef _DEBUG
+    constexpr bool verbose = true;
+#else
+    static const bool verbose = std::getenv("COSYVOICE_LOG_VERBOSE")
+        || std::getenv("COSYVOICE_STAGE_TIMING")
+        || std::getenv("COSYVOICE_HIFT_PHASE_LOG");
+#endif
+
 #ifdef _WIN32
     UINT uCodePage = GetConsoleOutputCP();
     if (uCodePage != CP_UTF8)
-        SetConsoleCP(CP_UTF8);
+        SetConsoleOutputCP(CP_UTF8);
 #endif
     switch (level)
     {
     case GGML_LOG_LEVEL_NONE:
     case GGML_LOG_LEVEL_INFO:
     case GGML_LOG_LEVEL_DEBUG:
-#ifdef _DEBUG
-        fputs(text, stdout);
-        fflush(stdout);
-#endif
+        if (verbose)
+        {
+            fputs(text, stdout);
+            fflush(stdout);
+        }
         if (level == GGML_LOG_LEVEL_DEBUG)
             debug_output(text);
         break;
     case GGML_LOG_LEVEL_WARN:
-        fputs("\033[93m", stdout);
-        fputs(text, stdout);
-        fputs("\033[0m", stdout);
+        fprintf(stdout, "\033[93m%s\033[0m", text);
         debug_output(text);
         fflush(stdout);
         break;
     case GGML_LOG_LEVEL_ERROR:
-        fputs("\033[31m", stderr);
-        fputs(text, stderr);
-        fputs("\033[0m", stderr);
+        fprintf(stderr, "\033[31m%s\033[0m", text);
         debug_output(text);
         fflush(stderr);
     }
 
 #ifdef _WIN32
     if (uCodePage != CP_UTF8)
-        SetConsoleCP(uCodePage);
+        SetConsoleOutputCP(uCodePage);
 #endif
 }
 
-cosyvoice_context_t cosyvoice_load_ext(const void* data, size_t size, const cosyvoice_context_params_t* params, ggml_backend_t backend, uint32_t n_threads, uint32_t version)
+static bool host_zero_copy_eligible(ggml_backend_t backend)
+{
+    if (const char* env = std::getenv("COSYVOICE_NO_MMAP_ZEROCOPY"); env && *env && std::strcmp(env, "0") != 0)
+        return false;
+
+    auto* dev = ggml_backend_get_device(backend);
+    if (!dev) return false;
+
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    return props.type == GGML_BACKEND_DEVICE_TYPE_CPU && props.caps.buffer_from_host_ptr;
+}
+
+// Resolve the backend-aligned view of a host buffer that backs the weights in place.
+// The base must be aligned for `ggml_backend_dev_buffer_from_host_ptr()`, and every
+// parsed tensor must fall inside the buffer. The caller buffer is otherwise left as-is.
+static bool host_alias_view(
+    const void* data,
+    size_t size,
+    const gguf_parser& parser,
+    size_t alignment,
+    const void** out_alias,
+    size_t* out_size)
+{
+    if (!data || size == 0 || alignment == 0)
+        return false;
+
+    const auto address = reinterpret_cast<uintptr_t>(data);
+    const size_t pad = (alignment - address % alignment) % alignment;
+    if (pad >= size)
+        return false;
+
+    const auto* base = static_cast<const char*>(data);
+    const auto* alias = base + pad;
+    const auto* end = base + size;
+    for (const auto& tensor : parser.info)
+    {
+        const auto* tensor_data = static_cast<const char*>(tensor.t.data);
+        if (tensor_data < alias || tensor_data > end)
+            return false;
+        if (tensor.nbytes > static_cast<size_t>(end - tensor_data))
+            return false;
+    }
+
+    *out_alias = alias;
+    *out_size = size - pad;
+    return true;
+}
+
+static cosyvoice_context_t cosyvoice_load_impl(
+    const void* data,
+    size_t size,
+    const cosyvoice_model_params_t& params,
+    ggml_backend_t backend,
+    uint32_t n_threads,
+    file_mmap* mmap_owner,
+    bool zero_copy)
 {
     gguf_parser parser;
     gguf_loader loader(parser, data, size);
-    if (!loader) return nullptr;
-
-    cosyvoice_context_params_v4_cpp params_v4 = {};
-    params_v4.cosyvoice_context_params_t::operator=(*params);
-    params_v4.strict_seed_mode = true;
-
-    if (version >= COSYVOICE_CONTEXT_PARAMS_V2_VERSION)
-        params_v4.n_workers = std::max(1u, reinterpret_cast<const cosyvoice_context_params_v2_t*>(params)->n_workers);
-    else
-        params_v4.n_workers = 1;
-
-    if (version >= COSYVOICE_CONTEXT_PARAMS_V3_VERSION)
+    if (!loader)
     {
-        auto* p_v3 = reinterpret_cast<const cosyvoice_context_params_v3_t*>(params);
-        params_v4.dit_kv_cache_type = p_v3->dit_kv_cache_type;
-        params_v4.dit_kv_fixed_slots = p_v3->dit_kv_fixed_slots;
-        params_v4.dit_kv_offloadable_slots = p_v3->dit_kv_offloadable_slots;
-        params_v4.dit_allow_kv_cache_fallback = p_v3->dit_allow_kv_cache_fallback;
-        params_v4.dit_kv_cache_length = p_v3->dit_kv_cache_length;
-        if (params_v4.dit_kv_cache_length == 0)
-            params_v4.dit_kv_cache_length = params->n_max_seq * 10;
-
-        // A single offloadable slot buys one CPU round-trip per chunk plus a dedicated
-        // scratch slot; converting it to a fixed slot is strictly cheaper and simpler.
-        if (params_v4.dit_kv_offloadable_slots == 1)
-        {
-            params_v4.dit_kv_offloadable_slots = 0;
-            ++params_v4.dit_kv_fixed_slots;
-        }
-    }
-    else
-    {
-        params_v4.dit_kv_fixed_slots = 0;
-        params_v4.dit_kv_offloadable_slots = 0;
-        params_v4.dit_kv_cache_length = params->n_max_seq * 10;
-        params_v4.dit_allow_kv_cache_fallback = true;
-        params_v4.dit_kv_cache_type = COSYVOICE_MAKE_SEPARATE_KV_CACHE(COSYVOICE_KV_CACHE_TYPE_Q8_0, COSYVOICE_KV_CACHE_TYPE_Q4_0, COSYVOICE_KV_CACHE_TYPE_Q8_0);
+        // A caller-supplied backend is consumed even when loading fails.
+        ggml_backend_free(backend);
+        return nullptr;
     }
 
-    if (version >= COSYVOICE_CONTEXT_PARAMS_V4_VERSION)
-    {
-        // Carry the requested step count into the internal params; it is resolved
-        // against the GGUF metadata and clamped inside cosyvoice_model_3::load().
-        auto* p_v4 = reinterpret_cast<const cosyvoice_context_params_v4_t*>(params);
-        params_v4.diffusion_steps = p_v4->diffusion_steps;
-        params_v4.dit_kv_actual_fixed_slots = p_v4->dit_kv_actual_fixed_slots;
-        params_v4.dit_kv_actual_offloadable_slots = p_v4->dit_kv_actual_offloadable_slots;
-        params_v4.strict_seed_mode = p_v4->strict_seed_mode;
-    }
+    ggml_backend_ptr backend_guard(backend ? backend : ggml_backend_init_best());
+    if (!backend_guard)
+        return nullptr;
 
     cosyvoice_context_3* ctx = nullptr;
     try
     {
-        ctx = new cosyvoice_context_3(params_v4,
-            backend ? backend : ggml_backend_init_best()
-        );
+        ctx = new cosyvoice_context_3(params, backend_guard.get());
+        backend_guard.release();
+        if (host_zero_copy_eligible(ctx->worker->backend.get()))
+        {
+            const void* host_data = nullptr;
+            size_t host_size = 0;
+            if (mmap_owner)
+            {
+                ctx->shared->mmap = std::move(*mmap_owner);
+                host_data = ctx->shared->mmap.data();
+                host_size = ctx->shared->mmap.size();
+            }
+            else if (zero_copy)
+            {
+                host_data = data;
+                host_size = size;
+            }
+
+            if (host_data)
+            {
+                const size_t alignment = ggml_backend_buft_get_alignment(
+                    ggml_backend_get_default_buffer_type(ctx->worker->backend.get()));
+
+                const void* alias = nullptr;
+                size_t alias_size = 0;
+                if (host_alias_view(host_data, host_size, parser, alignment, &alias, &alias_size))
+                {
+                    ctx->shared->host_alias = alias;
+                    ctx->shared->host_alias_size = alias_size;
+                    cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
+                        "weights: using {} bytes in place from host memory\n", alias_size).c_str());
+                }
+                else
+                {
+                    cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN,
+                        "weights: the host buffer cannot be used in place; copying the weights instead.\n");
+                }
+            }
+        }
+
         ctx->cosyvoice_model_3::load(loader);
         ctx->cosyvoice_tokenizer::load(loader);
 
         auto ggml_backend_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->worker->cpu_backend.get())), "ggml_backend_set_n_threads"));
         if (n_threads == 0)
-            n_threads = std::max<uint32_t>(1, std::thread::hardware_concurrency() / params_v4.n_workers);
+            n_threads = std::max<uint32_t>(1, std::thread::hardware_concurrency() / params.n_workers);
         if (n_threads != 0)
             ggml_backend_set_n_threads(ctx->worker->cpu_backend.get(), n_threads);
     }
@@ -229,42 +489,91 @@ cosyvoice_context_t cosyvoice_load_ext(const void* data, size_t size, const cosy
     return ctx;
 }
 
-cosyvoice_context_t cosyvoice_load_from_file_ext(
-    const char* filename,
-    const cosyvoice_context_params_t* params,
+static bool resolve_model_params(
+    const cosyvoice_model_params_t* params,
+    size_t params_size,
+    cosyvoice_model_params_t* resolved)
+{
+    if (!cosyvoice_init_default_model_params(resolved, sizeof(*resolved)))
+        return false;
+
+    if (!params)
+        return true;
+
+    if (!known_model_params_size(params_size))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            "ignoring model parameters: unknown params struct size {}.\n",
+            params_size).c_str());
+        return false;
+    }
+
+    std::memcpy(resolved, params, params_size);
+    return true;
+}
+
+static cosyvoice_context_t cosyvoice_load_model_impl(
+    const void* data,
+    size_t size,
+    const cosyvoice_model_params_t* params,
+    size_t params_size,
     ggml_backend_t backend,
     uint32_t n_threads,
-    uint32_t version)
+    file_mmap* mmap_owner,
+    bool zero_copy)
+{
+    cosyvoice_model_params_t resolved;
+    if (!resolve_model_params(params, params_size, &resolved))
+    {
+        ggml_backend_free(backend);
+        return nullptr;
+    }
+
+    return cosyvoice_load_impl(data, size, resolved, backend, n_threads, mmap_owner, zero_copy);
+}
+
+cosyvoice_context_t cosyvoice_load_model_ext(
+    const char* filename,
+    const cosyvoice_model_params_t* params,
+    size_t params_size,
+    ggml_backend_t backend,
+    uint32_t n_threads)
 {
     file_mmap mmap(filename);
-    return mmap ? cosyvoice_load_ext(mmap.data(), mmap.size(), params, backend, n_threads, version) : nullptr;
+    if (!mmap)
+    {
+        ggml_backend_free(backend);
+        return nullptr;
+    }
+    return cosyvoice_load_model_impl(mmap.data(), mmap.size(), params, params_size, backend, n_threads, &mmap, false);
 }
 
-cosyvoice_context_t cosyvoice_load_from_file(const char* filename)
+cosyvoice_context_t cosyvoice_load_model_from_memory(
+    const void* data,
+    size_t size,
+    bool zero_copy,
+    const cosyvoice_model_params_t* params,
+    size_t params_size,
+    ggml_backend_t backend,
+    uint32_t n_threads)
 {
-    cosyvoice_context_params_t params;
-    cosyvoice_init_default_context_params(&params);
-    return cosyvoice_load_from_file_with_params(filename, &params);
+    return cosyvoice_load_model_impl(data, size, params, params_size, backend, n_threads, nullptr, zero_copy);
 }
 
-cosyvoice_context_t cosyvoice_load_from_file_with_params(const char* filename, const cosyvoice_context_params_t* params)
+cosyvoice_context_t cosyvoice_load_model_with_params(
+    const char* filename,
+    const cosyvoice_model_params_t* params,
+    size_t params_size)
 {
-    return cosyvoice_load_from_file_ext(filename, params, nullptr, 0);
+    return cosyvoice_load_model_ext(filename, params, params_size, nullptr, 0);
 }
 
-cosyvoice_context_t cosyvoice_load_from_file_with_params_v2(const char* filename, const cosyvoice_context_params_v2_t* params)
+cosyvoice_context_t cosyvoice_load_model(const char* filename)
 {
-    return cosyvoice_load_from_file_ext(filename, params, nullptr, 0);
-}
-
-cosyvoice_context_t cosyvoice_load_from_file_with_params_v3(const char* filename, const cosyvoice_context_params_v3_t* params)
-{
-    return cosyvoice_load_from_file_ext(filename, params, nullptr, 0);
-}
-
-cosyvoice_context_t cosyvoice_load_from_file_with_params_v4(const char* filename, const cosyvoice_context_params_v4_t* params)
-{
-    return cosyvoice_load_from_file_ext(filename, params, nullptr, 0);
+    cosyvoice_model_params_t params;
+    if (!cosyvoice_init_default_model_params(&params, sizeof(params)))
+        return nullptr;
+    return cosyvoice_load_model_with_params(filename, &params, sizeof(params));
 }
 
 cosyvoice_context_t cosyvoice_duplicate_context(cosyvoice_context_t ctx)
@@ -421,6 +730,16 @@ const int* cosyvoice_llm_get_accepted_tokens(cosyvoice_context_t ctx)
     return ctx->llm_get_accepted_tokens();
 }
 
+uint32_t cosyvoice_llm_get_n_emitted_tokens(cosyvoice_context_t ctx)
+{
+    return ctx->llm_get_n_emitted_tokens();
+}
+
+const int* cosyvoice_llm_get_emitted_tokens(cosyvoice_context_t ctx)
+{
+    return ctx->llm_get_emitted_tokens();
+}
+
 bool cosyvoice_llm_job(cosyvoice_context_t ctx, const int* text, uint32_t text_len, cosyvoice_prompt_t prompt)
 {
     return ctx->llm_job(text, text_len, prompt);
@@ -467,8 +786,8 @@ bool cosyvoice_tts(cosyvoice_context_t ctx, const int* text, uint32_t text_len, 
     use_count_guard guard(ctx);
 
     {
-        cosyvoice_context_params_t params;
-        ctx->get_context_params(&params);
+        cosyvoice_model_params_t params;
+        ctx->get_model_params(&params);
         if (!check_length(prompt, text_len, params.n_max_seq))
         {
             result->data = nullptr;
@@ -477,17 +796,47 @@ bool cosyvoice_tts(cosyvoice_context_t ctx, const int* text, uint32_t text_len, 
         }
     }
 
-    if (ctx->llm_job(text, text_len, prompt)
-        && ctx->token2wav(ctx->llm_get_accepted_tokens(), ctx->llm_get_n_accepted_tokens(), speed, prompt, result))
+    if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_LLM_BEGIN, 0))
     {
-        // Check if stop was requested during token2wav
-        if (ctx->is_stop_requested())
+        result->data = nullptr;
+        result->length = 0;
+        return false;
+    }
+
+    if (ctx->llm_job(text, text_len, prompt))
+    {
+        if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_LLM_END, static_cast<int32_t>(ctx->llm_get_n_emitted_tokens())))
         {
             result->data = nullptr;
             result->length = 0;
             return false;
         }
-        return true;
+
+        if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_TOKEN2WAV_BEGIN, 0))
+        {
+            result->data = nullptr;
+            result->length = 0;
+            return false;
+        }
+
+        if (ctx->token2wav(ctx->llm_get_emitted_tokens(), ctx->llm_get_n_emitted_tokens(), speed, prompt, result))
+        {
+            if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_TOKEN2WAV_END, 0))
+            {
+                result->data = nullptr;
+                result->length = 0;
+                return false;
+            }
+
+            // Check if stop was requested during token2wav
+            if (ctx->is_stop_requested())
+            {
+                result->data = nullptr;
+                result->length = 0;
+                return false;
+            }
+            return true;
+        }
     }
     result->data = nullptr;
     result->length = 0;
@@ -497,8 +846,8 @@ bool cosyvoice_tts(cosyvoice_context_t ctx, const int* text, uint32_t text_len, 
 bool cosyvoice_tts_stream(cosyvoice_context_t ctx, const int* text, uint32_t text_len, float speed, cosyvoice_prompt_t prompt, cosyvoice_tts_audio_callback_t callback, void* user_data)
 {
     {
-        cosyvoice_context_params_t params;
-        ctx->get_context_params(&params);
+        cosyvoice_model_params_t params;
+        ctx->get_model_params(&params);
         if (!check_length(prompt, text_len, params.n_max_seq))
             return false;
     }
@@ -509,6 +858,7 @@ bool cosyvoice_tts_stream(cosyvoice_context_t ctx, const int* text, uint32_t tex
         ctx->llm_clear_accepted_tokens();
         uint32_t n_tokens = 0;
         bool final = false;
+        uint32_t emitted_total = 0;
         do
         {
             const auto chunk_tokens = ctx->get_chunk_tokens();
@@ -517,19 +867,37 @@ bool cosyvoice_tts_stream(cosyvoice_context_t ctx, const int* text, uint32_t tex
                 return false;
 
             if (!final)
+            {
+                if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_LLM_BEGIN, 0))
+                    goto cleanup;
                 if (!ctx->llm_job_ext(text, text_len, prompt, chunk_tokens + 1, &final))
                     goto cleanup;
+                if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_LLM_END, static_cast<int32_t>(ctx->llm_get_n_emitted_tokens())))
+                    goto cleanup;
+            }
 
-            n_tokens = std::min(n_tokens + chunk_tokens, ctx->llm_get_n_accepted_tokens());
+            // Chunk accounting is on the vocoder-emitted count so the loop
+            // survives an LLM chunk that produces mostly filtered silence:
+            // `llm_job_ext` returns `final=false` on a chunk budget and grows
+            // `emitted_total` by at least the tokens that pass the filter, so
+            // we always have something new to render before we can exit.
+            emitted_total = ctx->llm_get_n_emitted_tokens();
+            n_tokens = std::min(n_tokens + chunk_tokens, emitted_total);
+
+            if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_TOKEN2WAV_BEGIN, 0))
+                goto cleanup;
 
             cosyvoice_generated_speech result = {};
-            if (!ctx->token2wav_ext(ctx->llm_get_accepted_tokens(), n_tokens, speed, prompt, true, ctx->llm_get_n_accepted_tokens() == n_tokens, &result))
+            if (!ctx->token2wav_ext(ctx->llm_get_emitted_tokens(), n_tokens, speed, prompt, true, final && n_tokens == emitted_total, &result))
+                goto cleanup;
+
+            if (!ctx->invoke_stage_callback(COSYVOICE_STAGE_TOKEN2WAV_END, 0))
                 goto cleanup;
 
             if (result.data && result.length > 0
                 && !callback(result.data, result.length, user_data))
                 goto cleanup;
-        } while (n_tokens != ctx->llm_get_n_accepted_tokens());
+        } while (!final || n_tokens != emitted_total);
 
         return true;
 
@@ -590,6 +958,21 @@ void cosyvoice_set_noise_callback(cosyvoice_context_t ctx, cosyvoice_noise_callb
 void cosyvoice_get_noise_callback(cosyvoice_context_t ctx, cosyvoice_noise_callback_t* callback, void** callback_ctx)
 {
     ctx->get_noise_callback(callback, callback_ctx);
+}
+
+void cosyvoice_set_sched_eval_callback(cosyvoice_context_t ctx, cosyvoice_sched_eval_callback_t callback, void* callback_ctx)
+{
+    ctx->set_sched_eval_callback(callback, callback_ctx);
+}
+
+void cosyvoice_set_stage_callback(cosyvoice_context_t ctx, cosyvoice_stage_callback_t callback, void* user_data)
+{
+    ctx->set_stage_callback(callback, user_data);
+}
+
+bool cosyvoice_llm_full_forward(cosyvoice_context_t ctx, enum ggml_type type, const void* data, uint32_t n_tokens, float* logits, uint64_t logits_capacity, uint32_t* n_vocab)
+{
+    return ctx->llm_full_forward(type, data, n_tokens, logits, logits_capacity, n_vocab);
 }
 
 uint32_t cosyvoice_get_hift_rand_ini_len(cosyvoice_context_t ctx)
@@ -657,9 +1040,23 @@ int cosyvoice_get_diffusion_steps(cosyvoice_context_t ctx)
     return ctx->get_diffusion_steps();
 }
 
-void cosyvoice_get_context_params(cosyvoice_context_t ctx, cosyvoice_context_params_t* params)
+bool cosyvoice_get_model_params(cosyvoice_context_t ctx, cosyvoice_model_params_t* params, size_t params_size)
 {
-    ctx->get_context_params(params);
+    if (!ctx || !params)
+        return false;
+
+    if (!known_model_params_size(params_size))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            "ignoring cosyvoice_get_model_params: unknown params struct size {}.\n",
+            params_size).c_str());
+        return false;
+    }
+
+    cosyvoice_model_params_t effective;
+    ctx->get_model_params(&effective);
+    std::memcpy(params, &effective, params_size);
+    return true;
 }
 
 uint32_t cosyvoice_get_n_workers(cosyvoice_context_t ctx)

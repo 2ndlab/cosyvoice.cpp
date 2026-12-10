@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "cosyvoice.h"
 #include "cosyvoice-lowlevel.h"
@@ -11,8 +11,20 @@
     #include "cosyvoice-audio.h"
 #endif
 
+#include <cstdio>
 #include <format>
 #include <memory>
+
+inline void print_build_info(const char* program)
+{
+    std::printf("%s %s (commit %s) | platform %s | compiler %s | config %s\n",
+        program,
+        cosyvoice_get_version_string(),
+        cosyvoice_get_build_commit(),
+        cosyvoice_get_build_platform(),
+        cosyvoice_get_build_compiler(),
+        cosyvoice_get_build_config());
+}
 
 template <typename T, auto deleter>
 struct tool_deleter { void operator()(T* ptr) const noexcept { deleter(ptr); } };
@@ -158,6 +170,10 @@ inline bool parse_kv_cache_type_arg(const std::string& value, cosyvoice_kv_cache
         *result = COSYVOICE_KV_CACHE_TYPE_Q4_1;
     else if (lowered == "q4_0")
         *result = COSYVOICE_KV_CACHE_TYPE_Q4_0;
+    else if (lowered == "bf16")
+        *result = COSYVOICE_KV_CACHE_TYPE_BF16;
+    else if (lowered == "f8_e4m3")
+        *result = COSYVOICE_KV_CACHE_TYPE_F8_E4M3;
     else
         return false;
     return true;
@@ -192,6 +208,22 @@ inline const char* inference_buffer_policy_to_string(cosyvoice_inference_buffer_
     }
 }
 
+// Scheduler reservations are per worker and only surface in the loader's
+// verbose INFO logs, so the tools print a concise summary whenever one is
+// active. Returns an empty string when nothing is reserved.
+inline std::string describe_sched_reserve(cosyvoice_context_t ctx, uint32_t reserved_frames)
+{
+    if (!ctx || reserved_frames == 0)
+        return {};
+
+    cosyvoice_memory_usage_t usage = {};
+    cosyvoice_get_memory_usage(ctx, &usage);
+    return std::format("{} mel frames (sched {:.1f} MiB, token2wav {:.1f} MiB)",
+        reserved_frames,
+        bytes_to_mib(usage.buffers + usage.cpu_buffers),
+        bytes_to_mib(usage.token2wav));
+}
+
 inline std::string kv_cache_type_to_string(cosyvoice_kv_cache_type_t type)
 {
     if (COSYVOICE_IS_SEPARATE_KV_CACHE(type))
@@ -221,6 +253,10 @@ inline std::string kv_cache_type_to_string(cosyvoice_kv_cache_type_t type)
         return "q4_1";
     case COSYVOICE_KV_CACHE_TYPE_Q4_0:
         return "q4_0";
+    case COSYVOICE_KV_CACHE_TYPE_BF16:
+        return "bf16";
+    case COSYVOICE_KV_CACHE_TYPE_F8_E4M3:
+        return "f8_e4m3";
     default:
         return "unknown";
     }

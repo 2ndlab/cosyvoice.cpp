@@ -1,7 +1,16 @@
 ﻿# cosyvoice.h API 参考
 
-本文档覆盖 `include/cosyvoice.h` 中声明的全部公开符号。
+本文档覆盖 `include/cosyvoice.h` 中的主要公开符号。迁移到 `cosyvoice-legacy.h` 的旧版上下文/加载符号仍保留在下方 legacy 章节中，供迁移参考。
 运行时支持通过多个 worker 槽实现并发推理；复制上下文后，不同线程可以绑定不同 worker，同时共享已加载的模型资源。
+
+## 弃用 / Legacy API
+
+以下符号已弃用。它们为了源码兼容性仍会导出，但声明位于 legacy 头文件：
+
+- `cosyvoice-legacy.h`：`cosyvoice_context_params_t`、`cosyvoice_context_params_v2_t`、`cosyvoice_context_params_v3_t`、`cosyvoice_context_params_v4_t`、C++ `..._v2_cpp` / `..._v3_cpp` / `..._v4_cpp`、`cosyvoice_llm_kv_cache_type_t`、`COSYVOICE_LLM_KV_CACHE_TYPE_*`、`cosyvoice_init_default_context_params`、`cosyvoice_load_from_file`、`cosyvoice_load_from_file_with_params` v1-v4、`cosyvoice_get_context_params`、`cosyvoice_init_backend`、`cosyvoice_init_backend_from_path`。
+- `cosyvoice-lowlevel-legacy.h`：`COSYVOICE_CONTEXT_PARAMS_*_VERSION`、`cosyvoice_load_from_file_ext`、`cosyvoice_load_ext`。
+
+新代码应使用 `cosyvoice_model_params_t`、`cosyvoice_init_default_model_params`、`cosyvoice_load_model`、`cosyvoice_load_model_with_params`、`cosyvoice_load_model_ext`、`cosyvoice_load_model_from_memory`、`cosyvoice_get_model_params` 和 `cosyvoice_init_runtime`。
 
 ## COSYVOICE_API
 
@@ -29,6 +38,113 @@
 
 静态链接时定义 `COSYVOICE_STATIC` 可关闭导入属性；Windows 默认使用 `__declspec(dllimport)`。
 
+## COSYVOICE_VERSION / COSYVOICE_TARGET_VERSION
+
+### 语法
+
+```c
+#define COSYVOICE_VERSION_MAJOR 0
+#define COSYVOICE_VERSION_MINOR 3
+#define COSYVOICE_VERSION_PATCH 0
+
+#define COSYVOICE_VERSION_ENCODE(major, minor, patch) \
+    (((major) << 16) | ((minor) << 8) | (patch))
+#define COSYVOICE_VERSION \
+    COSYVOICE_VERSION_ENCODE(COSYVOICE_VERSION_MAJOR, COSYVOICE_VERSION_MINOR, COSYVOICE_VERSION_PATCH)
+
+#ifndef COSYVOICE_TARGET_VERSION
+#define COSYVOICE_TARGET_VERSION COSYVOICE_VERSION
+#endif
+```
+
+### 说明
+
+`cosyvoice.h` 的版本宏。`COSYVOICE_VERSION` 将 major/minor/patch 打包为 `major << 16 | minor << 8 | patch`，可以直接用于 `#if` 表达式。`COSYVOICE_TARGET_VERSION` 默认为当前版本；在包含头文件前定义它可以选择旧版结构体布局；若比头文件更新则编译报错。
+
+## cosyvoice_get_version
+
+### 语法
+
+```c
+COSYVOICE_API uint32_t cosyvoice_get_version(void);
+```
+
+### 说明
+
+返回打包的库版本号（`COSYVOICE_VERSION`）。
+
+## cosyvoice_get_version_string
+
+### 语法
+
+```c
+COSYVOICE_API const char* cosyvoice_get_version_string(void);
+```
+
+### 说明
+
+返回库版本字符串，例如 `"0.3.0"`。指针在进程生命周期内稳定。
+
+## cosyvoice_get_target_version
+
+### 语法
+
+```c
+COSYVOICE_API uint32_t cosyvoice_get_target_version(void);
+```
+
+### 说明
+
+返回库编译时使用的打包 `COSYVOICE_TARGET_VERSION`。在用调用方编译的 `cosyvoice_runtime_params_t` 调用 `cosyvoice_init_runtime()` 前，将它与调用方的 `COSYVOICE_TARGET_VERSION` 比较。
+
+## cosyvoice_get_build_commit
+
+### 语法
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_commit(void);
+```
+
+### 说明
+
+返回库编译所用源码树的短 git 提交哈希，取值为 CMake 最后一次配置构建时的状态。若带有 `-dirty` 后缀，表示当时存在未提交的已跟踪文件修改。无法获取 git 信息时返回 `"unknown"`。指针在进程生命周期内稳定。
+
+## cosyvoice_get_build_platform
+
+### 语法
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_platform(void);
+```
+
+### 说明
+
+返回库编译的目标平台，例如 `"Windows AMD64"` 或 `"Linux x86_64"`。指针在进程生命周期内稳定。
+
+## cosyvoice_get_build_compiler
+
+### 语法
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_compiler(void);
+```
+
+### 说明
+
+返回编译库所用的编译器，例如 `"MSVC 19.44.35207.1"` 或 `"GNU 14.2.0"`。指针在进程生命周期内稳定。
+
+## cosyvoice_get_build_config
+
+### 语法
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_config(void);
+```
+
+### 说明
+
+返回库编译使用的构建配置，例如 `"Debug"` 或 `"Release"`。构建系统未定义该值时返回 `"unknown"`。指针在进程生命周期内稳定。
+
 ## cosyvoice_kv_cache_type_t
 
 ### 语法
@@ -43,24 +159,15 @@ typedef enum cosyvoice_kv_cache_type
     COSYVOICE_KV_CACHE_TYPE_Q5_0,
     COSYVOICE_KV_CACHE_TYPE_Q4_1,
     COSYVOICE_KV_CACHE_TYPE_Q4_0,
+    COSYVOICE_KV_CACHE_TYPE_BF16,
+    COSYVOICE_KV_CACHE_TYPE_F8_E4M3,
     COSYVOICE_KV_CACHE_TYPE_COUNT
-} cosyvoice_kv_cache_type_t, cosyvoice_llm_kv_cache_type_t;
+} cosyvoice_kv_cache_type_t;
 ```
 
-#### 向后兼容别名
+#### 旧版别名
 
-旧的 `cosyvoice_llm_kv_cache_type_t` 和 `COSYVOICE_LLM_KV_CACHE_TYPE_*` 常量以后向兼容宏提供：
-
-```c
-#define COSYVOICE_LLM_KV_CACHE_TYPE_F32   COSYVOICE_KV_CACHE_TYPE_F32
-#define COSYVOICE_LLM_KV_CACHE_TYPE_F16   COSYVOICE_KV_CACHE_TYPE_F16
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q8_0  COSYVOICE_KV_CACHE_TYPE_Q8_0
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q5_1  COSYVOICE_KV_CACHE_TYPE_Q5_1
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q5_0  COSYVOICE_KV_CACHE_TYPE_Q5_0
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q4_1  COSYVOICE_KV_CACHE_TYPE_Q4_1
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q4_0  COSYVOICE_KV_CACHE_TYPE_Q4_0
-#define COSYVOICE_LLM_KV_CACHE_TYPE_COUNT COSYVOICE_KV_CACHE_TYPE_COUNT
-```
+旧的 `cosyvoice_llm_kv_cache_type_t` 和 `COSYVOICE_LLM_KV_CACHE_TYPE_*` 常量声明在 `cosyvoice-legacy.h` 中。
 
 ### 说明
 
@@ -75,6 +182,8 @@ typedef enum cosyvoice_kv_cache_type
 - `COSYVOICE_KV_CACHE_TYPE_Q5_0`：GGML `Q5_0` 量化格式。
 - `COSYVOICE_KV_CACHE_TYPE_Q4_1`：GGML `Q4_1` 量化格式。
 - `COSYVOICE_KV_CACHE_TYPE_Q4_0`：GGML `Q4_0` 量化格式。
+- `COSYVOICE_KV_CACHE_TYPE_BF16`：16 位 bfloat 浮点格式。
+- `COSYVOICE_KV_CACHE_TYPE_F8_E4M3`：8 位浮点格式（E4M3）。
 - `COSYVOICE_KV_CACHE_TYPE_COUNT`：哨兵值，不用于运行配置。
 
 ### 分离 K/V 缓存宏
@@ -291,7 +400,7 @@ typedef struct cosyvoice_prompt_speech* cosyvoice_prompt_speech_t;
 
 ### 说明
 
-提示语音特征对象的不透明句柄。
+编码后的提示语音特征对象（语音 token、音色嵌入、mel 特征及可选转录文本）的不透明句柄；不包含原始音频波形。
 
 ## cosyvoice_prompt_t
 
@@ -345,8 +454,8 @@ typedef int (*cosyvoice_sampler_t)(
 - `probs`：完整词表概率缓冲区。
 - `size`：`probs` 元素数量。
 - `sampling_params`：当前采样参数。
-- `accepted_tokens`：当前序列已接受 token 列表。
-- `n_accepted_tokens`：已接受 token 数量。
+- `accepted_tokens`：截至目前完整的 LLM 历史，包含 vocoder 在合成前会过滤掉的静音 token。
+- `n_accepted_tokens`：该历史长度。
 - `sampler_ctx`：用户上下文指针。
 
 ### 返回值
@@ -354,6 +463,8 @@ typedef int (*cosyvoice_sampler_t)(
 被选中的 token ID。
 
 ## cosyvoice_context_params_t
+
+> **已弃用：** `cosyvoice-legacy.h` 中声明的旧版上下文参数块，包含 v2-v4 和 C++ 变体。新代码请使用 `cosyvoice_model_params_t`。
 
 ### 语法
 
@@ -394,6 +505,8 @@ typedef struct cosyvoice_context_params
 
 ### 说明
 
+`cosyvoice-legacy.h` 中声明的旧版上下文创建参数。新代码请使用 `cosyvoice_model_params_t`。
+
 上下文创建与推理行为控制参数集合。
 
 ### 成员
@@ -414,7 +527,79 @@ typedef struct cosyvoice_context_params
 - `sampler_ext`：带 worker 编号的自定义采样器，与 `sampler` 共用同一存储。运行时始终以扩展签名调用回调（末位多一个 `worker_no` 参数）；在此槽位放一个普通 `cosyvoice_sampler_t` 也可以，多余参数会被忽略。
 - `sampler_ctx`：传入采样回调的用户上下文。
 
+## cosyvoice_runtime_params_t
+
+### 语法
+
+```c
+#define COSYVOICE_BACKEND_PATH_SKIP ((const char*)(UINTPTR_MAX))
+
+typedef struct cosyvoice_runtime_params
+{
+    uint64_t memory_pool_bytes;
+    const char* backend_path;
+} cosyvoice_runtime_params_t;
+```
+
+### 说明
+
+传给 `cosyvoice_init_runtime()` 的进程级运行时选项。该调用同时初始化后端资源。
+
+### 字段
+
+- `memory_pool_bytes`：预分配的内部内存池大小（字节）。`0` 表示读取 `COSYVOICE_MEMORY_POOL_BYTES`；该变量未设置或无效时禁用池。
+- `backend_path`：加载后端资源所用目录。`NULL` 使用默认搜索路径并加载后端共享库。`COSYVOICE_BACKEND_PATH_SKIP` 跳过 `ggml_backend_load_all_from_path()`，只使用已链接进进程的后端。仅在 `cosyvoice_init_runtime()` 调用期间使用；调用方随后可释放字符串。
+
+### 备注
+
+该池服务于库内部按请求使用的临时容器（分词器工作缓冲和输出、文本分块、文本归一化、以及 TTS/worker 工作缓冲区）。加载后的模型、词表、prompt 和其它持久状态使用系统分配器。不超过 32 KiB 的请求由池服务；更大或要求超对齐的请求直接使用系统分配器。该值不是硬性内存上限：预分配的 arena 用尽后，池会继续从系统堆分配。
+
+新字段会追加在结构体末尾，并由 `COSYVOICE_TARGET_VERSION` 裁剪。调用方始终把自己头文件里的 `sizeof` 传给 `cosyvoice_init_runtime()`；该大小即调用方编译时所用的结构体版本，该大小不包含的字段按默认值处理。当前构建只接受 `sizeof(cosyvoice_runtime_params_t)`；后续构建会继续接受其仍支持的旧结构体大小。
+
+把 `backend_path` 设为 `COSYVOICE_BACKEND_PATH_SKIP` 即可跳过后端库加载，无需为此新增结构体版本。它是一个无效指针值，只用于比较，不会被解引用，也不会传给 GGML。
+
+## cosyvoice_init_runtime
+
+### 语法
+
+```c
+COSYVOICE_API bool cosyvoice_init_runtime(const cosyvoice_runtime_params_t* params, size_t params_size);
+```
+
+### 说明
+
+初始化进程级运行时选项和后端资源。
+
+### 参数
+
+- `params`：运行时选项。为 `NULL` 时，池使用 `COSYVOICE_MEMORY_POOL_BYTES`，`backend_path` 按 `NULL` 处理，`params_size` 被忽略。把 `backend_path` 设为 `COSYVOICE_BACKEND_PATH_SKIP` 可跳过后端共享库加载。
+- `params_size`：`params` 所指结构体的大小（字节）。传 `sizeof(cosyvoice_runtime_params_t)`。当前构建接受该大小；其它值会带警告拒绝。
+
+### 返回值
+
+成功返回 `true`；配置非法、运行时已初始化、加载的 GGML 大版本与编译期 `GGML_VERSION` 不匹配，或池化容器已经分配过内存后无法启用池时返回 `false`。
+
+### 备注
+
+应在加载模型或分词器之前调用。每个进程只能初始化一次。有效的 `COSYVOICE_MEMORY_POOL_BYTES` 在库加载时生效，并优先于 `memory_pool_bytes`；显式调用仍会初始化后端资源。变量未设置或无效且 `memory_pool_bytes` 为 `0` 时，池被禁用。如果池化容器已经分配过内存，再启用池会被警告拒绝，系统分配器保持生效。
+
+`cosyvoice_init_backend()` 和 `cosyvoice_init_backend_from_path()` 是 `cosyvoice_init_runtime()` 的 legacy 别名；前者跳过共享后端库加载，后者从指定路径加载共享后端库。两者都会应用内存池环境并消耗一次性运行时初始化机会。
+
+`params_size` 无法识别或 GGML 大版本不匹配属于调用方错误：会带警告拒绝，但**不消耗**一次性初始化机会，修正后可以重试。
+
+### 示例
+
+```c
+cosyvoice_runtime_params_t params = {0};
+params.backend_path = COSYVOICE_BACKEND_PATH_SKIP;
+if (!cosyvoice_init_runtime(&params, sizeof(params))) {
+    /* 处理初始化失败 */
+}
+```
+
 ## cosyvoice_init_backend
+
+> **已弃用：** `cosyvoice-legacy.h` 中的 legacy 别名。请使用 `cosyvoice_init_runtime()`。
 
 ### 语法
 
@@ -424,13 +609,15 @@ COSYVOICE_API void cosyvoice_init_backend();
 
 ### 说明
 
-初始化默认后端运行时。
+使用默认运行时参数和 `backend_path = COSYVOICE_BACKEND_PATH_SKIP` 调用 `cosyvoice_init_runtime()` 的 legacy 别名。
 
 ### 备注
 
-当选定的后端需要显式初始化时，在创建上下文之前调用。
+设置默认日志回调、初始化 ggml 计时、应用内存池环境，并跳过共享后端库加载。会消耗一次性运行时初始化机会。
 
 ## cosyvoice_init_backend_from_path
+
+> **已弃用：** `cosyvoice-legacy.h` 中的 legacy 别名。请使用带 `backend_path` 的 `cosyvoice_init_runtime()`。
 
 ### 语法
 
@@ -440,7 +627,7 @@ COSYVOICE_API void cosyvoice_init_backend_from_path(const char* dir_path);
 
 ### 说明
 
-使用指定目录初始化后端运行时。
+将 `dir_path` 作为 `backend_path` 调用 `cosyvoice_init_runtime()` 的 legacy 别名。
 
 ### 参数
 
@@ -448,7 +635,198 @@ COSYVOICE_API void cosyvoice_init_backend_from_path(const char* dir_path);
 
 ### 备注
 
-会从指定目录加载后端资源并完成运行时初始化。
+从 `dir_path` 加载共享后端库、初始化 ggml 计时、应用内存池环境，并消耗一次性运行时初始化机会。
+
+## COSYVOICE_MODEL_PARAMS_FLAG_STRICT_SEED_MODE / _LLM_USE_FLASH_ATTN / _FLOW_USE_FLASH_ATTN / _LLM_ALLOW_KV_CACHE_FALLBACK / _DIT_ALLOW_KV_CACHE_FALLBACK / _LLM_WEIGHT_FUSION / _DIT_WEIGHT_FUSION
+
+### 语法
+
+```c
+#define COSYVOICE_MODEL_PARAMS_FLAG_STRICT_SEED_MODE            (1u << 0)
+#define COSYVOICE_MODEL_PARAMS_FLAG_LLM_USE_FLASH_ATTN          (1u << 1)
+#define COSYVOICE_MODEL_PARAMS_FLAG_FLOW_USE_FLASH_ATTN         (1u << 2)
+#define COSYVOICE_MODEL_PARAMS_FLAG_LLM_ALLOW_KV_CACHE_FALLBACK (1u << 3)
+#define COSYVOICE_MODEL_PARAMS_FLAG_DIT_ALLOW_KV_CACHE_FALLBACK (1u << 4)
+#define COSYVOICE_MODEL_PARAMS_FLAG_LLM_WEIGHT_FUSION           (1u << 5)
+#define COSYVOICE_MODEL_PARAMS_FLAG_DIT_WEIGHT_FUSION           (1u << 6)
+```
+
+### 说明
+
+`cosyvoice_model_params_t::flags` 的位位置。每个 bit 对应结构体中的同名布尔位段。bit 7-31 保留，应保持为 0。
+
+### 取值
+
+- `COSYVOICE_MODEL_PARAMS_FLAG_STRICT_SEED_MODE`（bit 0）：`strict_seed_mode`。
+- `COSYVOICE_MODEL_PARAMS_FLAG_LLM_USE_FLASH_ATTN`（bit 1）：`llm_use_flash_attn`。
+- `COSYVOICE_MODEL_PARAMS_FLAG_FLOW_USE_FLASH_ATTN`（bit 2）：`flow_use_flash_attn`。
+- `COSYVOICE_MODEL_PARAMS_FLAG_LLM_ALLOW_KV_CACHE_FALLBACK`（bit 3）：`llm_allow_kv_cache_fallback`。
+- `COSYVOICE_MODEL_PARAMS_FLAG_DIT_ALLOW_KV_CACHE_FALLBACK`（bit 4）：`dit_allow_kv_cache_fallback`。
+- `COSYVOICE_MODEL_PARAMS_FLAG_LLM_WEIGHT_FUSION`（bit 5）：`llm_weight_fusion`。
+- `COSYVOICE_MODEL_PARAMS_FLAG_DIT_WEIGHT_FUSION`（bit 6）：`dit_weight_fusion`。
+
+## COSYVOICE_SCHED_RESERVE_AUTO
+
+### 语法
+
+```c
+#define COSYVOICE_SCHED_RESERVE_AUTO UINT32_MAX
+```
+
+### 说明
+
+`cosyvoice_model_params_t::sched_reserve_frames` 的哨兵值：在加载时按 `n_max_seq * token_mel_ratio` 推导预留长度，而不是使用固定帧数。
+
+## cosyvoice_model_params_t
+
+### 语法
+
+```c
+typedef struct cosyvoice_model_params
+{
+    union
+    {
+        struct
+        {
+            uint32_t strict_seed_mode : 1;
+            uint32_t llm_use_flash_attn : 1;
+            uint32_t flow_use_flash_attn : 1;
+            uint32_t llm_allow_kv_cache_fallback : 1;
+            uint32_t dit_allow_kv_cache_fallback : 1;
+            uint32_t llm_weight_fusion : 1;
+            uint32_t dit_weight_fusion : 1;
+            uint32_t : 25;
+        };
+        uint32_t flags;
+    };
+    cosyvoice_kv_cache_type_t llm_kv_cache_type;
+    cosyvoice_inference_buffer_policy_t inference_buffer_policy;
+
+    uint32_t n_batch;
+    uint32_t n_max_seq;
+    uint32_t seed;
+    cosyvoice_builtin_sampler_rng_policy_t builtin_sampler_rng_policy;
+    uint32_t n_workers;
+    cosyvoice_sampler_t sampler;
+    void* sampler_ctx;
+
+    cosyvoice_kv_cache_type_t dit_kv_cache_type;
+    uint32_t dit_kv_fixed_slots;
+    uint32_t dit_kv_offloadable_slots;
+    uint32_t dit_kv_cache_length;
+
+    int32_t diffusion_steps;
+    uint32_t dit_kv_actual_fixed_slots;
+    uint32_t dit_kv_actual_offloadable_slots;
+    uint32_t sched_reserve_frames;
+} cosyvoice_model_params_t;
+```
+
+### 说明
+
+加载模型时使用的扁平参数。该结构体把旧版 `cosyvoice_context_params_t` v1-v4 字段和 C++ 扁平变体合并成一个 C-compatible 类型，供新调用方使用。
+
+### 主要字段
+
+- `flags`：`COSYVOICE_MODEL_PARAMS_FLAG_*` 原始位掩码，与七个布尔位段互为别名；bit 7-31 保留，应保持为 0。
+- `llm_use_flash_attn`、`flow_use_flash_attn`：LLM 和 Flow 的 Flash Attention 开关。
+- `llm_weight_fusion`、`dit_weight_fusion`：当模型权重被拷贝到后端时，分别融合兼容的 LLM attention q/k/v 与 gate/up 权重、以及 DiT attention q/k/v 权重。两者默认开启且相互独立；原地 mmap 加载时不生效。
+- `llm_kv_cache_type`：LLM KV 缓存类型，可为统一枚举值，也可为 `COSYVOICE_MAKE_SEPARATE_KV_CACHE` 打包值。
+- `llm_allow_kv_cache_fallback`：不支持时是否允许回退 KV 类型。
+- `inference_buffer_policy`：推理缓冲策略。
+- `n_batch`、`n_max_seq`、`seed`、`builtin_sampler_rng_policy`：基础推理与采样配置。
+- `sampler`、`sampler_ctx`：可选自定义采样器；`NULL` 表示内置采样器。
+- `n_workers`：加载后创建的 worker 槽位数。
+- `dit_kv_cache_type`、`dit_allow_kv_cache_fallback`：DiT KV 缓存类型和回退行为。
+- `dit_kv_fixed_slots`、`dit_kv_offloadable_slots`、`dit_kv_cache_length`：DiT KV 缓存槽位规划。
+- `diffusion_steps`：flow-matching 扩散步数覆盖项；`<= 0` 表示沿用元数据/默认值。
+- `dit_kv_actual_fixed_slots`、`dit_kv_actual_offloadable_slots`：DiT KV 缓存物理槽位/分组共享控制。
+- `sched_reserve_frames`：加载时为 Flow 调度器和中间缓冲区预留的 mel 帧数。`0` 表示禁用；`COSYVOICE_SCHED_RESERVE_AUTO` 按 `n_max_seq * token_mel_ratio` 推导；`N > 0` 会被裁剪到该上限。配置了 DiT KV 缓存时忽略。有效的 `COSYVOICE_SCHED_RESERVE` 优先。
+- `strict_seed_mode`：`true` 严格保证 seed 可复现；`false` 跳过一个小 prefill pass。
+
+### 备注
+
+七个布尔选项共用一个 32 位字。未来 flags 可使用保留的 bit 7-31；新的非标志字段仍追加在末尾，不引入版本化变体。接受或返回模型参数结构体的 API 都带 `params_size`，库据此识别调用方结构体版本。
+
+## cosyvoice_init_default_model_params
+
+### 语法
+
+```c
+COSYVOICE_API bool cosyvoice_init_default_model_params(
+    cosyvoice_model_params_t* params,
+    size_t                    params_size
+);
+```
+
+### 说明
+
+用库默认值填充 `params`。七个 flag bit 全部启用。
+
+### 参数
+
+- `params_size`：`params` 所指结构体的大小（字节）。传 `sizeof(cosyvoice_model_params_t)`。
+
+### 返回值
+
+成功返回 `true`；`params` 为空或 `params_size` 不是已发布结构体大小时返回 `false`。
+
+## cosyvoice_load_model
+
+### 语法
+
+```c
+COSYVOICE_API cosyvoice_context_t cosyvoice_load_model(const char* filename);
+```
+
+### 说明
+
+使用默认模型参数从 GGUF 文件加载模型上下文。
+
+## cosyvoice_load_model_with_params
+
+### 语法
+
+```c
+COSYVOICE_API cosyvoice_context_t cosyvoice_load_model_with_params(
+    const char*                       filename,
+    const cosyvoice_model_params_t*   params,
+    size_t                            params_size
+);
+```
+
+### 说明
+
+使用显式模型参数从 GGUF 文件加载模型上下文。
+
+### 参数
+
+- `params`：模型参数。为 `NULL` 时使用默认值。
+- `params_size`：`params` 所指结构体的大小（字节）。传 `sizeof(cosyvoice_model_params_t)`；`params` 为 `NULL` 时忽略。
+
+## cosyvoice_get_model_params
+
+### 语法
+
+```c
+COSYVOICE_API bool cosyvoice_get_model_params(
+    cosyvoice_context_t       ctx,
+    cosyvoice_model_params_t* params,
+    size_t                    params_size
+);
+```
+
+### 说明
+
+写入已加载上下文的实际模型参数，包括在加载时最终确定的值。特别是 `sched_reserve_frames` 返回实际预留的 mel 帧数，而不是 `COSYVOICE_SCHED_RESERVE_AUTO`：`0` 表示未预留；auto 或由环境变量触发的预留则报告解析后的具体帧数。配置了 DiT KV cache 时会跳过预留，因此即使请求过预留，该字段也返回 `0`。`seed` 与采样器字段同样反映当前 worker 的状态。
+
+### 参数
+
+- `params_size`：`params` 所指结构体的大小（字节）。传 `sizeof(cosyvoice_model_params_t)`。
+
+### 返回值
+
+成功返回 `true`；`params` 为空或 `params_size` 不是已发布结构体大小时返回 `false`。
 
 ## COSYVOICE_SIMD_CONTROL_SUPPORTED
 
@@ -612,6 +990,8 @@ COSYVOICE_API bool cosyvoice_set_simd_level(cosyvoice_simd_level_t level);
 
 ## cosyvoice_init_default_context_params
 
+> **已弃用：** `cosyvoice-legacy.h` 中的旧版接口。请使用 `cosyvoice_init_default_model_params()`。
+
 ### 语法
 
 ```c
@@ -627,6 +1007,8 @@ COSYVOICE_API void cosyvoice_init_default_context_params(cosyvoice_context_param
 - `params`：输出参数结构体。
 
 ## cosyvoice_load_from_file
+
+> **已弃用：** `cosyvoice-legacy.h` 中的旧版加载接口，包含 `_with_params` v1-v4。请使用 `cosyvoice_load_model()` 或 `cosyvoice_load_model_with_params()`。
 
 ### 语法
 
@@ -1033,6 +1415,8 @@ COSYVOICE_API void cosyvoice_free(cosyvoice_context_t ctx);
 
 ## cosyvoice_get_context_params
 
+> **已弃用：** `cosyvoice-legacy.h` 中的旧版接口。请使用 `cosyvoice_get_model_params()`。
+
 ### 语法
 
 ```c
@@ -1379,7 +1763,7 @@ COSYVOICE_API cosyvoice_prompt_speech_t cosyvoice_prompt_speech_load_from_file(c
 
 ### 说明
 
-从文件加载提示语音特征。
+从文件加载编码后的提示语音特征。
 
 ### 参数
 
@@ -1399,7 +1783,7 @@ COSYVOICE_API cosyvoice_prompt_speech_t cosyvoice_prompt_speech_load(const void*
 
 ### 说明
 
-从内存缓冲区加载提示语音特征。
+从内存缓冲区加载编码后的提示语音特征。
 
 ### 参数
 
@@ -1412,7 +1796,8 @@ COSYVOICE_API cosyvoice_prompt_speech_t cosyvoice_prompt_speech_load(const void*
 
 ### 备注
 
-- 数据缓冲区必须包含 `feat`、`embedding`、`tokens`、`text` 等张量的提示语音 GGUF 格式。
+- 数据缓冲区必须是包含 `feat`、`embedding`、`tokens`、`text` 等张量的编码后提示语音特征 GGUF。
+- 该 GGUF 仅保存提取后的特征，不包含原始音频波形。
 - 如果元数据中包含 CRC32 校验和，则会自动验证。
 - 加载完成后，数据缓冲区可由调用方释放。
 
@@ -1426,11 +1811,11 @@ COSYVOICE_API bool cosyvoice_prompt_speech_save_to_file(cosyvoice_prompt_speech_
 
 ### 说明
 
-将提示语音对象保存到文件。
+将编码后的提示语音特征保存到文件。
 
 ### 参数
 
-- `prompt_speech`：提示语音对象。
+- `prompt_speech`：提示语音特征对象。
 - `filename`：输出路径。
 
 ### 返回值
@@ -1447,12 +1832,12 @@ COSYVOICE_API cosyvoice_prompt_t cosyvoice_prompt_init_from_prompt_speech(cosyvo
 
 ### 说明
 
-根据提示语音对象构建提示句柄。
+根据编码后的提示语音特征对象构建提示句柄。
 
 ### 参数
 
 - `ctx`：模型上下文。
-- `prompt_speech`：提示语音对象。
+- `prompt_speech`：提示语音特征对象。
 
 ### 返回值
 
@@ -1468,7 +1853,7 @@ COSYVOICE_API void cosyvoice_prompt_speech_free(cosyvoice_prompt_speech_t prompt
 
 ### 说明
 
-释放提示语音对象。
+释放提示语音特征对象。
 
 ### 参数
 
@@ -2032,7 +2417,7 @@ typedef struct cosyvoice_memory_usage
 - `token2wav`：token2wav 中间缓冲占用。
 - `buffers`：内部缓冲占用。
 - `cpu_buffers`：CPU 缓冲占用。
-- `offloaded_kv_cache`：下放到 CPU 的 KV 缓存占用。
+- `offloaded_kv_cache`：下放到 CPU 的 KV 缓存占用（LLM 与 DiT 缓存合计）。
 - `random_noise`：随机噪声缓冲占用。
 
 ## cosyvoice_get_memory_usage

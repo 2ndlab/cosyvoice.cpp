@@ -1,4 +1,4 @@
-#ifndef COSYVOICE_LOWLEVEL_H
+﻿#ifndef COSYVOICE_LOWLEVEL_H
 #define COSYVOICE_LOWLEVEL_H
 
 #ifndef COSYVOICE_H
@@ -64,14 +64,26 @@ typedef float* (*cosyvoice_noise_callback_t)(
     void*                            ctx
 );
 
-// ----------------------------------------------------------------------------
-// Context Parameters Versioning
-// ----------------------------------------------------------------------------
-
-#define COSYVOICE_CONTEXT_PARAMS_VERSION     (0ul)
-#define COSYVOICE_CONTEXT_PARAMS_V2_VERSION  (1ul)
-#define COSYVOICE_CONTEXT_PARAMS_V3_VERSION  (2ul)
-#define COSYVOICE_CONTEXT_PARAMS_V4_VERSION  (3ul)
+/**
+ * @brief Callback invoked by the backend scheduler around tensor evaluation.
+ * @param t Graph node about to be evaluated (when `ask` is true) or just evaluated (when `ask` is false).
+ * @param ask If true, the callback is asked whether it needs the result of `t`; if the callback returns
+ *            true, the scheduler synchronizes and calls it again with `ask` set to false.
+ *            If false, `t` has just been evaluated and its data is readable.
+ * @param ctx User context passed when registering the callback.
+ * @return When `ask` is true, whether the result of `t` is needed (the scheduler then evaluates `t`,
+ *         synchronizes, and invokes the callback again with `ask` set to false).
+ *         When `ask` is false, whether evaluation should continue; returning false aborts the
+ *         remaining nodes of the current graph, so always return true unless aborting is intended.
+ * @note When `ask` is true the callback must not read tensor data; it should only inspect the node.
+ * @note Returning true for a node makes the scheduler evaluate graphs node-by-node up to that node,
+ *       which slows down inference. Only request the nodes that are actually needed.
+ */
+typedef bool (*cosyvoice_sched_eval_callback_t)(
+    struct ggml_tensor* t,
+    bool                ask,
+    void*               ctx
+);
 
 // ----------------------------------------------------------------------------
 // Logging Utilities
@@ -90,86 +102,105 @@ COSYVOICE_API void cosyvoice_log_callback_default(enum ggml_log_level level, con
 // ----------------------------------------------------------------------------
 
 /**
- * @brief Load a model context with explicit backend, threading, and context parameters.
+ * @brief Load a model context from a file with explicit backend and threading.
  * @note `backend == NULL` selects the default backend.
- * @note If `backend != NULL`, backend ownership is transferred to the created context and released by `cosyvoice_free()`.
+ * @note If `backend != NULL`, ownership is transferred to the library: on success `cosyvoice_free()`
+ *       releases it, on failure the loader frees it before returning `NULL`.
  * @note Set `n_threads` to 0 to use hardware concurrency when available.
+ * @param params_size Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_model_params_t)`.
+ * @note `params` may be NULL, in which case `params_size` is ignored and defaults are used.
  */
-COSYVOICE_API cosyvoice_context_t cosyvoice_load_from_file_ext(
+COSYVOICE_API cosyvoice_context_t cosyvoice_load_model_ext(
     const char*                       filename,
-    const cosyvoice_context_params_t* params,
-    ggml_backend_t                    backend,
-    uint32_t                          n_threads,
-    uint32_t                          params_version
-);
-
-#ifdef __cplusplus
-}
-
-namespace cosyvoice::internal_utils
-{
-template<typename T, typename U>
-struct _is_same { static constexpr bool value = false; };
-template<typename T>
-struct _is_same<T, T> { static constexpr bool value = true; };
-}
-
-/**
- * @brief C++ wrapper for `cosyvoice_load_from_file_ext` that deduces the context parameter version from the type of `params`.
- * @note This overload is only available in C++ and requires the full definition of all context parameter types.
- */
-template<typename params_t>
-constexpr cosyvoice_context_t cosyvoice_load_from_file_ext(
-    const char*                       filename,
-    const params_t*                   params,
+    const cosyvoice_model_params_t*   params,
+    size_t                            params_size,
     ggml_backend_t                    backend,
     uint32_t                          n_threads
-)
-{
-    using namespace cosyvoice::internal_utils;
-
-    if constexpr (_is_same<params_t, cosyvoice_context_params_t>::value)
-        return cosyvoice_load_from_file_ext(filename, params, backend, n_threads, COSYVOICE_CONTEXT_PARAMS_VERSION);
-    else if constexpr (_is_same<params_t, cosyvoice_context_params_v2_t>::value)
-        return cosyvoice_load_from_file_ext(filename, &params->base_params, backend, n_threads, COSYVOICE_CONTEXT_PARAMS_V2_VERSION);
-    else if constexpr (_is_same<params_t, cosyvoice_context_params_v3_t>::value)
-        return cosyvoice_load_from_file_ext(filename, &params->base_params.base_params, backend, n_threads, COSYVOICE_CONTEXT_PARAMS_V3_VERSION);
-    else if constexpr (_is_same<params_t, cosyvoice_context_params_v4_t>::value)
-        return cosyvoice_load_from_file_ext(filename, &params->base_params.base_params.base_params, backend, n_threads, COSYVOICE_CONTEXT_PARAMS_V4_VERSION);
-    else
-    {
-        static_assert(_is_same<params_t, cosyvoice_context_params_v2_cpp>::value || _is_same<params_t, cosyvoice_context_params_v3_cpp>::value || _is_same<params_t, cosyvoice_context_params_v4_cpp>::value, "Unsupported context parameter type");
-        constexpr auto version =
-            _is_same<params_t, cosyvoice_context_params_v4_cpp>::value ? COSYVOICE_CONTEXT_PARAMS_V4_VERSION :
-            _is_same<params_t, cosyvoice_context_params_v3_cpp>::value ? COSYVOICE_CONTEXT_PARAMS_V3_VERSION :
-            COSYVOICE_CONTEXT_PARAMS_V2_VERSION;
-        return cosyvoice_load_from_file_ext(filename, reinterpret_cast<const cosyvoice_context_params_t*>(params), backend, n_threads, version);
-    }
-}
-
-extern "C" {
-#endif
+);
 
 /**
- * @brief Load a model context with explicit backend, threading, and context parameters.
+ * @brief Load a model context from memory with explicit backend and threading.
  * @note `backend == NULL` selects the default backend.
- * @note If `backend != NULL`, backend ownership is transferred to the created context and released by `cosyvoice_free()`.
+ * @note If `backend != NULL`, ownership is transferred to the library: on success `cosyvoice_free()`
+ *       releases it, on failure the loader frees it before returning `NULL`.
  * @note Set `n_threads` to 0 to use hardware concurrency when available.
- * @note After loading, the data buffer is no longer needed and can be freed by the caller.
+ * @note With `zero_copy == false`, the data buffer is no longer needed after loading and can be freed by the caller.
+ * @note With `zero_copy == true`, a CPU backend that supports `buffer_from_host_ptr` points the weight tensors
+ *       into `data` instead of copying them; the buffer needs no alignment (up to 31 leading bytes are skipped).
+ *       It must stay valid and unchanged until `cosyvoice_free()` (including any context created by
+ *       `cosyvoice_duplicate_context()`); other backends fall back to copying.
+ * @param params_size Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_model_params_t)`.
+ * @note `params` may be NULL, in which case `params_size` is ignored and defaults are used.
  */
-COSYVOICE_API cosyvoice_context_t cosyvoice_load_ext(
+COSYVOICE_API cosyvoice_context_t cosyvoice_load_model_from_memory(
     const void*                       data,
     size_t                            size,
-    const cosyvoice_context_params_t* params,
+    bool                              zero_copy,
+    const cosyvoice_model_params_t*   params,
+    size_t                            params_size,
     ggml_backend_t                    backend,
-    uint32_t                          n_threads,
-    uint32_t                          params_version
+    uint32_t                          n_threads
 );
 
 /**
  * @brief Get the status code of the last backend operation.
  */
 COSYVOICE_API enum ggml_status cosyvoice_get_last_status(cosyvoice_context_t ctx);
+
+// ----------------------------------------------------------------------------
+// Scheduler Evaluation
+// ----------------------------------------------------------------------------
+
+/**
+ * @brief Register a scheduler evaluation callback for the active worker.
+ * @note Use cosyvoice_set_worker_no() to select the worker before registering. Each worker keeps
+ *       its own callback and user context; registering on one worker leaves the others unchanged.
+ * @note Passing a null callback removes the callback from the active worker.
+ * @note The callback is invoked from the worker's inference thread. Registering or removing the
+ *       callback is not thread-safe while inference is in flight on that worker.
+ * @note Enabling a callback that requests nodes forces node-by-node graph evaluation and reduces
+ *       inference performance. The callback persists across buffer-cache resets of that worker.
+ */
+COSYVOICE_API void cosyvoice_set_sched_eval_callback(cosyvoice_context_t ctx, cosyvoice_sched_eval_callback_t callback, void* callback_ctx);
+
+// ----------------------------------------------------------------------------
+// Pipeline Stage Notifications
+// ----------------------------------------------------------------------------
+
+/**
+ * @brief Pipeline stages reported through @ref cosyvoice_stage_callback_t.
+ */
+typedef enum cosyvoice_stage_t
+{
+    COSYVOICE_STAGE_LLM_BEGIN,       ///< The LLM stage is about to start. Return false to cancel the call.
+    COSYVOICE_STAGE_LLM_TOKEN,       ///< A speech token was accepted. `value` is the number of vocoder-emitted tokens so far (see @ref cosyvoice_llm_get_n_emitted_tokens). Return false to stop generation and continue with token2wav.
+    COSYVOICE_STAGE_LLM_END,         ///< The LLM stage finished. `value` is the number of vocoder-emitted tokens. Return false to cancel the call.
+    COSYVOICE_STAGE_TOKEN2WAV_BEGIN, ///< The token2wav stage is about to start. Return false to cancel the call.
+    COSYVOICE_STAGE_FLOW_STEP,       ///< A flow-matching DiT step is about to run. `value` is the 0-based step index. Return false to skip this step (non-streaming) or cancel the call (streaming).
+    COSYVOICE_STAGE_HIFT_BEGIN,      ///< The HiFT vocoder is about to run. Return false to cancel the call.
+    COSYVOICE_STAGE_TOKEN2WAV_END,   ///< The token2wav stage finished. Return false to cancel the call.
+} cosyvoice_stage_t;
+
+/**
+ * @brief Callback invoked at pipeline stage boundaries.
+ * @param stage The stage event.
+ * @param value Event-specific integer value (see @ref cosyvoice_stage_t).
+ * @param worker_no Index of the worker whose pipeline reported the event.
+ * @param user_data User context passed to @ref cosyvoice_set_stage_callback.
+ * @return false to cancel the call, stop LLM generation, or skip a flow step, depending on the stage.
+ * @note The callback runs on the inference thread while the worker is in use. Do not call context
+ *       APIs that wait for the worker from the callback (they will deadlock); read-only getters
+ *       are safe.
+ * @note The callback is stored at context level and shared by all workers; @p worker_no identifies
+ *       the source worker.
+ */
+typedef bool (*cosyvoice_stage_callback_t)(cosyvoice_stage_t stage, int32_t value, uint32_t worker_no, void* user_data);
+
+/**
+ * @brief Register a pipeline stage callback at context level, shared by all workers.
+ * @note Passing a null callback removes the callback.
+ */
+COSYVOICE_API void cosyvoice_set_stage_callback(cosyvoice_context_t ctx, cosyvoice_stage_callback_t callback, void* user_data);
 
 // ----------------------------------------------------------------------------
 // Embedding Tensor Access
@@ -265,24 +296,67 @@ COSYVOICE_API int  cosyvoice_llm_sample_token(cosyvoice_context_t ctx);
 COSYVOICE_API bool cosyvoice_llm_is_stop_token(cosyvoice_context_t ctx, int token_id);
 
 /**
- * @brief Accept the given token as the next token in the generated sequence.
- */
+* @brief Accept the given token as the next token in the generated sequence.
+* @note Appends to the full LLM history (see @ref cosyvoice_llm_get_accepted_tokens)
+*       and, after the model-specific silence filter, to the vocoder-emitted buffer
+*       (see @ref cosyvoice_llm_get_emitted_tokens).
+*/
 COSYVOICE_API void cosyvoice_llm_accept_token(cosyvoice_context_t ctx, int token_id);
 
 /**
- * @brief Clear all accepted tokens.
+ * @brief Clear the accepted-token history and the vocoder-emitted buffer.
  */
 COSYVOICE_API void cosyvoice_llm_clear_accepted_tokens(cosyvoice_context_t ctx);
 
 /**
- * @brief Get the number of tokens accepted in the current sequence.
+ * @brief Get the length of the full LLM history.
+ * @note Includes every sampled non-stop token, even if the FSQ silence filter
+ *       later drops it before the vocoder. Use @ref cosyvoice_llm_get_n_emitted_tokens
+ *       for the count actually fed to token2wav.
  */
 COSYVOICE_API uint32_t   cosyvoice_llm_get_n_accepted_tokens(cosyvoice_context_t ctx);
 
 /**
- * @brief Get a pointer to the accepted-token buffer.
+ * @brief Get a pointer to the full LLM history buffer.
  */
 COSYVOICE_API const int* cosyvoice_llm_get_accepted_tokens(cosyvoice_context_t ctx);
+
+/**
+ * @brief Get the length of the vocoder-emitted buffer: the LLM history with at
+ *        most @c 5 consecutive silent tokens kept. This is the buffer to feed
+ *        to @ref cosyvoice_token2wav / @ref cosyvoice_token2wav_ext.
+ */
+COSYVOICE_API uint32_t   cosyvoice_llm_get_n_emitted_tokens(cosyvoice_context_t ctx);
+
+/**
+ * @brief Get a pointer to the vocoder-emitted buffer.
+ */
+COSYVOICE_API const int* cosyvoice_llm_get_emitted_tokens(cosyvoice_context_t ctx);
+
+/**
+ * @brief Run a full LLM forward pass over the given embedding rows without sampling.
+ * @param type Type of the embedding rows in @p data (for example F32, or the speech-token embedding table's quantized type).
+ * @param data @p n_tokens embedding rows; the row length is the speech-token embedding width.
+ * @param n_tokens Number of rows. Must not exceed the context batch size (@ref cosyvoice_model_params_t::n_batch).
+ * @param logits Optional output buffer for the teacher-forced logits in `[n_tokens][n_vocab]` row-major order.
+ * @param logits_capacity Capacity of @p logits in floats. When @p logits is non-null it must be at least `n_tokens * n_vocab`.
+ * @param n_vocab Output parameter for the number of logits per token.
+ * @note All LLM layers are evaluated on every row, including the final layer, and the output
+ *       projection is computed. The rows are processed on top of the active worker's current
+ *       LLM KV-cache contents; truncate the cache first with @ref cosyvoice_llm_set_kv_cache_len
+ *       to replay a suffix of a longer sequence, and call again with the next slice for batches
+ *       larger than @p n_batch. Pipeline stage callbacks are not fired by this function.
+ * @note This is also usable as a warmup pass on an empty cache.
+ */
+COSYVOICE_API bool cosyvoice_llm_full_forward(
+    cosyvoice_context_t ctx,
+    enum ggml_type      type,
+    const void*         data,
+    uint32_t            n_tokens,
+    float*              logits,
+    uint64_t            logits_capacity,
+    uint32_t*           n_vocab
+);
 
 // ----------------------------------------------------------------------------
 // Low-Level Inference Routines
@@ -302,7 +376,7 @@ COSYVOICE_API bool cosyvoice_llm_job(
 /**
 * @brief Run the LLM with the given input tokens and prompt, with additional options.
  * @param max_new_tokens Maximum number of new tokens to generate. If 0, no new tokens are generated.
- * @param final Output parameter indicating whether the generation is complete (true) or more tokens can be generated (false).
+ * @param final Output parameter. True when generation is complete: a stop token was sampled, the stage callback returned false, or the max token-to-text ratio was reached (truncation). False when more tokens can be generated in a subsequent call.
  * @note @p text must not be nullptr. Use @ref cosyvoice_llm_get_n_accepted_tokens to check whether this is a fresh run or a continuation.
  */
 COSYVOICE_API bool cosyvoice_llm_job_ext(

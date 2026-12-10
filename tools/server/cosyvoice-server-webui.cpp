@@ -1,4 +1,4 @@
-#include "cosyvoice-server.h"
+﻿#include "cosyvoice-server.h"
 #include "server_common.h"
 #include "resource.h"
 #include "tool_common_cosyvoice.h"
@@ -430,18 +430,30 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
         json += ",\"strict_seed\":" + std::string(runtime.strict_seed_mode ? "true" : "false");
         if (!runtime.model_slots.empty())
         {
-            cosyvoice_context_params_t actual_params;
-            cosyvoice_get_context_params(runtime.model_slots.front().get(), &actual_params);
+            cosyvoice_model_params_t actual_params;
+            cosyvoice_get_model_params(runtime.model_slots.front().get(), &actual_params, sizeof(actual_params));
             json += std::format(",\"max_llm_len\":{}", actual_params.n_max_seq);
             json += ",\"k_cache_type\":\"" + kv_cache_type_to_string(actual_params.llm_k_cache_type) + "\"";
             json += ",\"v_cache_type\":\"" + kv_cache_type_to_string(actual_params.llm_v_cache_type) + "\"";
             json += ",\"buffer_policy\":\"" + std::string(inference_buffer_policy_to_string(actual_params.inference_buffer_policy)) + "\"";
             json += ",\"llm_use_flash_attn\":" + std::string(actual_params.llm_use_flash_attn ? "true" : "false");
             json += ",\"flow_use_flash_attn\":" + std::string(actual_params.flow_use_flash_attn ? "true" : "false");
+            json += ",\"llm_weight_fusion\":" + std::string(actual_params.llm_weight_fusion ? "true" : "false");
+            json += ",\"dit_weight_fusion\":" + std::string(actual_params.dit_weight_fusion ? "true" : "false");
             auto arch = cosyvoice_get_architecture(runtime.model_slots.front().get());
             if (arch && *arch)
                 json += ",\"model_arch\":\"" + std::string(arch) + "\"";
             json += std::format(",\"diffusion_steps\":{}", cosyvoice_get_diffusion_steps(runtime.model_slots.front().get()));
+            json += std::format(",\"sched_reserve_frames\":{}", actual_params.sched_reserve_frames);
+            if (actual_params.sched_reserve_frames != 0)
+            {
+                cosyvoice_memory_usage_t mem = {};
+                cosyvoice_get_memory_usage(runtime.model_slots.front().get(), &mem);
+                json += std::format(",\"sched_reserve_mib\":{:.1f}",
+                    bytes_to_mib(mem.buffers + mem.cpu_buffers + mem.token2wav));
+            }
+            else
+                json += ",\"sched_reserve_mib\":0";
         }
 #if !defined(COSYVOICE_NO_FRONTEND)
         bool fe_avail = runtime.frontend_ctx ? true : false;
@@ -844,13 +856,7 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
         // ---- Streaming path ----
         if (is_streaming)
         {
-            // Build WAV header ahead of time
-            std::string wav_header;
-            if (fmt == response_audio_format::wav)
-                build_wav_header(&wav_header, runtime.sample_rate);
-
             auto content_type = response_format_to_content_type(fmt);
-            bool has_wav = (fmt == response_audio_format::wav);
             // Copy shared state needed inside the provider.
             // The provider runs AFTER the route handler returns, so any
             // reference to local variables is dangling — capture by value only.
@@ -862,22 +868,11 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
             auto conn_checker = req.is_connection_closed;  // copy the socket-checker function
 
             res.set_chunked_content_provider(content_type,
-                [&rt, vctx, text_copy, instr_copy, speed, mode, fmt, wav_header, has_wav, log_ctx_copy, applied_seed, conn_checker, tts_scope]
+                [&rt, vctx, text_copy, instr_copy, speed, mode, fmt, log_ctx_copy, applied_seed, conn_checker, tts_scope]
                 (size_t /*offset*/, DataSink& sink) -> bool
                 {
                     auto model_ctx = get_slot_model_context(rt, 0);
                     connection_monitor mon(conn_checker, rt.stop_pool, model_ctx);
-
-                    // Write WAV header first
-                    if (has_wav && !wav_header.empty())
-                    {
-                        if (!sink.write(wav_header.data(), wav_header.size()))
-                        {
-                            mon.join();
-                            sink.done();
-                            return true;
-                        }
-                    }
 
                     std::atomic<bool> aborted{false};
                     std::string stream_error;
@@ -888,11 +883,10 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
 #ifndef COSYVOICE_NO_AUDIO
                     cb_ctx.encoder = rt.audio_encoder.get();
 #endif
-                    cb_ctx.format              = fmt;
-                    cb_ctx.sample_rate         = rt.sample_rate;
-                    cb_ctx.wav_header_written  = has_wav;
-                    cb_ctx.error_out           = &stream_error;
-                    cb_ctx.aborted             = &aborted;
+                    cb_ctx.format      = fmt;
+                    cb_ctx.sample_rate = rt.sample_rate;
+                    cb_ctx.error_out   = &stream_error;
+                    cb_ctx.aborted     = &aborted;
 
                     auto stream_cb = [](const float* audio, uint32_t n, void* ud) -> bool
                     {
@@ -908,18 +902,24 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
                         ok = cosyvoice_tts_zero_shot_stream(vctx, text_copy.c_str(), speed, stream_cb, &cb_ctx);
 
                     mon.join();
-                    sink.done();
 
+                    // stream_audio_chunk attaches the WAV header to the first audio
+                    // chunk, so a failure that yields no audio has written nothing.
+                    // A hard failure (as opposed to a client abort) cancels the
+                    // transfer, so a truncated synthesis is never read as complete.
                     if (!ok && !aborted)
+                    {
                         log_request_done(rt.log_level, log_ctx_copy,
                             request_log_status::failed, 200, applied_seed, 0, "stream_tts_failed");
-                    else
-                        log_request_done(rt.log_level, log_ctx_copy,
-                            request_log_status::ok, 200, applied_seed, 0, "stream_tts");
+                        return false;
+                    }
 
+                    log_request_done(rt.log_level, log_ctx_copy,
+                        request_log_status::ok, 200, applied_seed, 0, "stream_tts");
+                    sink.done();
                     return true;
                 },
-                [](bool /*success*/) { /* resource releaser - no-op */ });
+                [](bool /*success*/) { /* resource releaser - no-op; tts_scope is owned by the provider capture */ });
 
             return;
         }
@@ -1195,86 +1195,98 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
             return;
         }
 
-        // Build context params with defaults
-        cosyvoice_context_params_v4_cpp context_params_v4 = {};
-        cosyvoice_context_params_v3_cpp& context_params = context_params_v4;
-        context_params.dit_allow_kv_cache_fallback = true;
-        cosyvoice_init_default_context_params(&context_params);
+        // Build model params with defaults
+        cosyvoice_model_params_t params = {};
+        params.dit_allow_kv_cache_fallback = true;
+        cosyvoice_init_default_model_params(&params, sizeof(params));
+        params.sched_reserve_frames = runtime.sched_reserve_frames;
 
         if (runtime.has_seed)
-            context_params.seed = runtime.seed;
-        context_params.n_workers = 1;
+            params.seed = runtime.seed;
+        params.n_workers = 1;
         bool strict_seed_mode = runtime.strict_seed_mode;
         if (body.contains("strict_seed_mode"))
             strict_seed_mode = body["strict_seed_mode"].get<bool>();
-        context_params_v4.strict_seed_mode = strict_seed_mode;
+        params.strict_seed_mode = strict_seed_mode;
 
         // Apply optional advanced config from request
         if (body.contains("llm_kv_cache_type"))
         {
             cosyvoice_kv_cache_type_t kv_type;
             if (parse_kv_cache_type_arg(body["llm_kv_cache_type"].get<std::string>(), &kv_type))
-                context_params.llm_kv_cache_type = kv_type;
+                params.llm_kv_cache_type = kv_type;
         }
         if (body.contains("dit_kv_cache_type"))
         {
             cosyvoice_kv_cache_type_t kv_type;
             if (parse_kv_cache_type_arg(body["dit_kv_cache_type"].get<std::string>(), &kv_type))
-                context_params.dit_kv_cache_type = kv_type;
+                params.dit_kv_cache_type = kv_type;
         }
         if (body.contains("dit_kv_fixed_slots"))
         {
             uint32_t v = body["dit_kv_fixed_slots"].get<uint32_t>();
-            context_params.dit_kv_fixed_slots = v;
+            params.dit_kv_fixed_slots = v;
         }
         if (body.contains("dit_kv_offloadable_slots"))
         {
             uint32_t v = body["dit_kv_offloadable_slots"].get<uint32_t>();
-            context_params.dit_kv_offloadable_slots = v;
+            params.dit_kv_offloadable_slots = v;
         }
         if (body.contains("dit_kv_actual_fixed_slots"))
         {
             uint32_t v = body["dit_kv_actual_fixed_slots"].get<uint32_t>();
-            context_params_v4.dit_kv_actual_fixed_slots = v;
+            params.dit_kv_actual_fixed_slots = v;
         }
         if (body.contains("dit_kv_actual_offloadable_slots"))
         {
             uint32_t v = body["dit_kv_actual_offloadable_slots"].get<uint32_t>();
-            context_params_v4.dit_kv_actual_offloadable_slots = v;
+            params.dit_kv_actual_offloadable_slots = v;
         }
         if (body.contains("dit_kv_cache_length"))
         {
             uint32_t v = body["dit_kv_cache_length"].get<uint32_t>();
-            context_params.dit_kv_cache_length = v;
+            params.dit_kv_cache_length = v;
         }
         if (body.contains("diffusion_steps"))
         {
             int v = body["diffusion_steps"].get<int>();
-            context_params_v4.diffusion_steps = v;
+            params.diffusion_steps = v;
         }
         if (body.contains("inference_buffer_policy"))
         {
             cosyvoice_inference_buffer_policy_t policy;
             if (parse_inference_buffer_policy_arg(body["inference_buffer_policy"].get<std::string>(), &policy))
-                context_params.inference_buffer_policy = policy;
+                params.inference_buffer_policy = policy;
         }
         if (body.contains("max_llm_len"))
         {
             uint32_t v = body["max_llm_len"].get<uint32_t>();
-            if (v > 0) context_params.n_max_seq = v;
+            if (v > 0) params.n_max_seq = v;
         }
         if (body.contains("llm_use_flash_attn"))
-            context_params.llm_use_flash_attn = body["llm_use_flash_attn"].get<bool>();
+            params.llm_use_flash_attn = body["llm_use_flash_attn"].get<bool>();
         if (body.contains("flow_use_flash_attn"))
-            context_params.flow_use_flash_attn = body["flow_use_flash_attn"].get<bool>();
+            params.flow_use_flash_attn = body["flow_use_flash_attn"].get<bool>();
+
+        // Inherit the server startup weight-fusion defaults unless the request overrides them.
+        bool llm_weight_fusion = runtime.llm_weight_fusion;
+        if (body.contains("llm_weight_fusion"))
+            llm_weight_fusion = body["llm_weight_fusion"].get<bool>();
+        params.llm_weight_fusion = llm_weight_fusion;
+
+        bool dit_weight_fusion = runtime.dit_weight_fusion;
+        if (body.contains("dit_weight_fusion"))
+            dit_weight_fusion = body["dit_weight_fusion"].get<bool>();
+        params.dit_weight_fusion = dit_weight_fusion;
 
         // Load the model - check result FIRST, then store
         uint32_t chunk_tokens_val = 0;
         if (body.contains("chunk_tokens"))
             chunk_tokens_val = body["chunk_tokens"].get<uint32_t>();
-        auto loaded_ctx = cosyvoice_load_from_file_ext(
+        auto loaded_ctx = cosyvoice_load_model_ext(
             model_path.c_str(),
-            &context_params_v4,
+            &params,
+            sizeof(params),
             backend,
             n_threads);
 
@@ -1291,10 +1303,13 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
 
         // Log model details
         {
-            cosyvoice_context_params_t p;
-            cosyvoice_get_context_params(loaded_ctx, &p);
+            cosyvoice_model_params_t p;
+            cosyvoice_get_model_params(loaded_ctx, &p, sizeof(p));
+            const auto sched_info = p.sched_reserve_frames == 0
+                ? std::string()
+                : std::format(", sched reserve: {}", describe_sched_reserve(loaded_ctx, p.sched_reserve_frames));
             log_message(runtime.log_level, server_log_level::concise, "WEBUI",
-                "Model loaded: %s (arch=%s, backend=%s, threads=%u, kv_cache_type=%s, buffer=%s, max_llm_len=%u, steps=%d)",
+                "Model loaded: %s (arch=%s, backend=%s, threads=%u, kv_cache_type=%s, buffer=%s, max_llm_len=%u, steps=%d)%s",
                 model_path.c_str(),
                 cosyvoice_get_architecture(loaded_ctx) ? cosyvoice_get_architecture(loaded_ctx) : "?",
                 backend_type.c_str(),
@@ -1302,7 +1317,8 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
                 kv_cache_type_to_string(p.llm_kv_cache_type).c_str(),
                 inference_buffer_policy_to_string(p.inference_buffer_policy),
                 p.n_max_seq,
-                cosyvoice_get_diffusion_steps(loaded_ctx));
+                cosyvoice_get_diffusion_steps(loaded_ctx),
+                sched_info.c_str());
         }
 
         // Set served model name
@@ -1323,18 +1339,17 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
         // Sample rate
         runtime.sample_rate = cosyvoice_get_sample_rate(runtime.model_slots.front().get());
 
-        // Save effective DiT KV cache params (v3-specific, not available via get_context_params)
+        // Save effective DiT KV cache params
         {
-            // context_params is a cosyvoice_context_params_v3_cpp from the outer scope
-            // (defined above when building the load request)
-            const auto& cp = context_params;
-            runtime.dit_kv_fixed_slots       = cp.dit_kv_fixed_slots;
-            runtime.dit_kv_offloadable_slots = cp.dit_kv_offloadable_slots;
-            runtime.dit_kv_cache_length      = cp.dit_kv_cache_length;
-            runtime.dit_kv_actual_fixed_slots = context_params_v4.dit_kv_actual_fixed_slots;
-            runtime.dit_kv_actual_offloadable_slots = context_params_v4.dit_kv_actual_offloadable_slots;
-            runtime.diffusion_steps          = context_params_v4.diffusion_steps;
-            runtime.strict_seed_mode         = strict_seed_mode;
+            cosyvoice_model_params_t effective;
+            cosyvoice_get_model_params(loaded_ctx, &effective, sizeof(effective));
+            runtime.dit_kv_fixed_slots       = effective.dit_kv_fixed_slots;
+            runtime.dit_kv_offloadable_slots = effective.dit_kv_offloadable_slots;
+            runtime.dit_kv_cache_length      = effective.dit_kv_cache_length;
+            runtime.dit_kv_actual_fixed_slots = effective.dit_kv_actual_fixed_slots;
+            runtime.dit_kv_actual_offloadable_slots = effective.dit_kv_actual_offloadable_slots;
+            runtime.diffusion_steps          = effective.diffusion_steps;
+            runtime.strict_seed_mode         = effective.strict_seed_mode;
         }
 
         // Apply chunk_tokens if specified
@@ -1435,6 +1450,8 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
         d["default_backend"]       = "auto";
         d["default_n_threads"]     = 0;
         d["strict_seed_mode"]      = runtime.strict_seed_mode;
+        d["default_llm_weight_fusion"] = runtime.llm_weight_fusion;
+        d["default_dit_weight_fusion"] = runtime.dit_weight_fusion;
 
         // Default DiT KV types (overridden below when model is loaded)
         d["default_dit_k_cache_type"]  = "q8_0";
@@ -1533,8 +1550,8 @@ int cosyvoice_server_webui_run(server_runtime& runtime)
 #endif
     if (!runtime.model_slots.empty())
     {
-        cosyvoice_context_params_t ap;
-        cosyvoice_get_context_params(runtime.model_slots.front().get(), &ap);
+        cosyvoice_model_params_t ap;
+        cosyvoice_get_model_params(runtime.model_slots.front().get(), &ap, sizeof(ap));
         print_info_log(runtime.log_level, "  llm_use_flash_attn : %s\n", ap.llm_use_flash_attn ? "yes" : "no");
         print_info_log(runtime.log_level, "  flow_use_flash_attn: %s\n", ap.flow_use_flash_attn ? "yes" : "no");
     }

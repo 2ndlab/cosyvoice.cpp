@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #ifndef COSYVOICE_H
 #error "This header is not meant to be included directly. Please include cosyvoice.h before including this header."
@@ -23,7 +23,7 @@ struct cosyvoice_model_context
     virtual void get_default_generation_config(cosyvoice_generation_config_t* config) = 0; ///< Copy the model-default generation configuration into `config`.
     virtual void get_generation_config(cosyvoice_generation_config_t* config) = 0; ///< Copy the current active worker's generation configuration into `config`.
     virtual bool set_generation_config(const cosyvoice_generation_config_t* config) = 0; ///< Validate and apply a generation configuration to the active worker.
-    virtual void get_context_params(cosyvoice_context_params_t* params) = 0; ///< Copy the effective context parameters into `params`.
+    virtual void get_model_params(cosyvoice_model_params_t* params) = 0; ///< Copy the effective model parameters into `params`.
     virtual const char* get_instruction_prefix() = 0; ///< Get the instruction prefix expected by the current model.
     virtual const char* get_architecture() = 0; ///< Get a string identifying the current model architecture, e.g. "cosyvoice3-2512".
     virtual bool is_backend_uma() = 0; ///< Query whether the backend appears to use unified memory (UMA).
@@ -59,9 +59,11 @@ struct cosyvoice_model_context
     virtual int llm_sample_token() = 0; ///< Sample the next token from the current logits.
     virtual bool llm_is_stop_token(int token_id) = 0; ///< Check whether a token should stop generation.
     virtual void llm_accept_token(int token_id) = 0; ///< Accept a sampled token into the current sequence.
-    virtual void llm_clear_accepted_tokens() = 0; ///< Clear the accepted-token history.
-    virtual uint32_t llm_get_n_accepted_tokens() = 0; ///< Get the number of accepted tokens.
-    virtual const int* llm_get_accepted_tokens() = 0; ///< Get the accepted-token buffer.
+    virtual void llm_clear_accepted_tokens() = 0; ///< Clear the accepted-token history and the vocoder-emitted buffer.
+    virtual uint32_t llm_get_n_accepted_tokens() = 0; ///< Get the full LLM history length (every sampled token, including filtered silence).
+    virtual const int* llm_get_accepted_tokens() = 0; ///< Get the full LLM history buffer.
+    virtual uint32_t llm_get_n_emitted_tokens() = 0; ///< Get the vocoder-emitted length: history filtered by the model-specific silence rule.
+    virtual const int* llm_get_emitted_tokens() = 0; ///< Get the vocoder-emitted buffer.
 
     // Inference
     virtual bool llm_job(
@@ -121,6 +123,16 @@ struct cosyvoice_model_context
     virtual void get_noise_callback(cosyvoice_noise_callback_t* callback, void** callback_ctx) = 0; ///< Query the shared noise callback.
     virtual uint32_t get_hift_rand_ini_len() = 0; ///< Get the required shared HiFT initialization-noise length.
     virtual void set_hift_rand_ini(const float* data) = 0; ///< Set the shared HiFT initialization-noise buffer.
+
+    // Scheduler Evaluation
+    virtual void set_sched_eval_callback(cosyvoice_sched_eval_callback_t callback, void* callback_ctx) = 0; ///< Register the scheduler evaluation callback for the active worker. Pass a null callback to remove it.
+
+    // Pipeline Stage Notifications
+    virtual void set_stage_callback(cosyvoice_stage_callback_t callback, void* user_data) = 0; ///< Register a pipeline stage callback for the active worker.
+    virtual bool invoke_stage_callback(cosyvoice_stage_t stage, int32_t value) = 0; ///< Fire a pipeline stage event. Returns true when there is no callback or the callback returns true.
+
+    // Sequence Replay
+    virtual bool llm_full_forward(ggml_type type, const void* data, uint32_t n_tokens, float* logits, uint64_t logits_capacity, uint32_t* n_vocab) = 0; ///< Run a full LLM forward pass over the given embedding rows without sampling, on top of the current KV-cache contents.
 
     // Stop-request API
     virtual void request_stop() = 0; ///< Request that the active worker's current job stop as soon as possible.

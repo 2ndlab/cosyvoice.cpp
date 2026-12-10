@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #if defined(_WIN32) && !defined(COSYVOICE_STATIC)
     #define COSYVOICE_API __declspec(dllexport)
@@ -7,11 +7,11 @@
 #include "cosyvoice.h"
 #include "cosyvoice-lowlevel.h"
 #include "cosyvoice-interface.h"
+#include "cosyvoice-memory.h"
 
 #include <vector>
 #include <utility>
 #include <memory>
-#include <string>
 #include <atomic>
 
 constexpr int kCosyVoiceGraphSize = GGML_DEFAULT_GRAPH_SIZE + 512;
@@ -166,11 +166,11 @@ struct cosyvoice_tokenization_result_impl : cosyvoice_tokenization_result {
     int* get_tokens() { return tokens.data(); }
     uint32_t get_n_tokens() { return static_cast<uint32_t>(tokens.size()); }
 
-    std::vector<int> tokens;
+    vector<int> tokens;
 };
 
 bool cosyvoice_frontend_util_text_normalize(
-    std::string& text,
+    string& text,
     const char* orig_text,
     uint32_t text_len,
     const char* locale

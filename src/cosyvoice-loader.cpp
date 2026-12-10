@@ -1,14 +1,17 @@
-#include "cosyvoice-model.h"
+﻿#include "cosyvoice-model.h"
 #include "cosyvoice-loader.h"
 #include "cosyvoice-kv-cache.h"
 
+#include <array>
 #include <tuple>
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <format>
 #include <span>
@@ -80,7 +83,7 @@ bool backend_looks_uma(ggml_backend_t backend, ggml_backend_buffer* buffer)
     const auto buffer_size = ggml_backend_buffer_get_size(buffer);
     if (buffer_size < kUmaProbeBytes)
     {
-        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, std::format(
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
             "UMA probe: skipped (buffer of {} bytes is smaller than the {} byte probe)\n",
             buffer_size, kUmaProbeBytes).c_str());
         return false;
@@ -123,7 +126,7 @@ bool backend_looks_uma(ggml_backend_t backend, ggml_backend_buffer* buffer)
     const auto uma = backend_fit.bandwidth_bytes_per_us >= memcpy_fit.bandwidth_bytes_per_us * 0.7;
     cosyvoice_call_ggml_log_callback(
         GGML_LOG_LEVEL_INFO,
-        std::format(
+        format_pooled(
             "UMA probe: memcpy={:.1f} MiB/s (overhead {:.1f} us), backend={:.1f} MiB/s (overhead {:.1f} us), guess: UMA={}\n",
             memcpy_mib_s,
             memcpy_fit.overhead_us,
@@ -136,6 +139,18 @@ bool backend_looks_uma(ggml_backend_t backend, ggml_backend_buffer* buffer)
     return uma;
 }
 #endif
+}
+
+// Query the backend for the exact operation shape that the inference graphs use
+// (F8_E4M3 weight x F32 activation), so backends that lack the kernels are
+// rejected without hardcoding backend names. The context is borrowed from the
+// worker and must outlive the probe.
+static bool supports_mul_mat(ggml_backend_t backend, ggml_context* ctx, ggml_type type)
+{
+    auto weight = ggml_new_tensor_2d(ctx, type, 256, 256);
+    auto input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 8);
+    auto result = ggml_mul_mat(ctx, weight, input);
+    return ggml_backend_supports_op(backend, result);
 }
 
 #define LOAD_SUBMODULE_EX(name, module) do {\
@@ -160,74 +175,210 @@ bool backend_looks_uma(ggml_backend_t backend, ggml_backend_buffer* buffer)
 #define LOAD_METADATA(name) GGML_ASSERT(loader.get_metadata(prefix, #name, name))
 #define LOAD_METADATA_NOPREFIX(name) GGML_ASSERT(loader.get_metadata(#name, name))
 
-constexpr uint32_t GGML_TENSOR_FLAG_NEED_EPS_ADJUST = 28u << 0;
-
-static inline void set_tensor_eps(ggml_tensor* tensor, float eps)
+static void load_adaln_linear(gguf_loader& loader, std::string_view prefix, Linear& linear, std::span<const int64_t> plus_one_chunks)
 {
-    GGML_ASSERT(tensor && tensor->type == GGML_TYPE_F32);
+    linear.weight = loader.get_gguf_tensor(prefix, "weight");
+    loader.register_tensor(prefix, "weight", &linear.weight);
 
-    tensor->flags |= GGML_TENSOR_FLAG_NEED_EPS_ADJUST;
-    *reinterpret_cast<float*>(tensor->op_params) = eps;
+    const int64_t c = linear.weight->ne[0];
+    const int64_t n = linear.weight->ne[1];
+    GGML_ASSERT(c > 0 && n % c == 0);
+
+    std::vector<float> data(static_cast<size_t>(n), 0.f);
+    const auto bias = loader.get_gguf_tensor(prefix, "bias", true);
+    if (bias)
+    {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_nelements(bias) == n);
+        std::memcpy(data.data(), ggml_get_data(bias), sizeof(float) * static_cast<size_t>(n));
+    }
+
+    for (const int64_t chunk : plus_one_chunks)
+    {
+        GGML_ASSERT(chunk >= 0 && (chunk + 1) * c <= n);
+        for (int64_t i = chunk * c; i != (chunk + 1) * c; ++i)
+            data[static_cast<size_t>(i)] += 1.f;
+    }
+
+    loader.register_derived_tensor(prefix, "bias", &linear.bias, { n, 1, 1, 1 }, std::move(data));
 }
 
-static inline float get_tensor_eps(const ggml_tensor* tensor)
+static bool is_under_prefix(std::string_view name, std::string_view prefix)
 {
-    return (tensor->flags & GGML_TENSOR_FLAG_NEED_EPS_ADJUST)
-        ? *reinterpret_cast<const float*>(tensor->op_params)
-        : 0.0f;
+    return name == prefix ||
+        (name.size() > prefix.size() && name[prefix.size()] == '.' && name.starts_with(prefix));
 }
 
-void BasicModule::OnLoad(gguf_loader& loader, const std::string& prefix)
+void gguf_loader::unregister_module(std::string_view prefix)
+{
+    std::erase_if(tensors, [&](const auto& entry)
+    {
+        return is_under_prefix(entry.first, prefix);
+    });
+    std::erase_if(derived_tensors, [&](const auto& entry)
+    {
+        return is_under_prefix(entry.name, prefix);
+    });
+}
+
+static bool can_fuse_weight_group(std::span<ggml_tensor*> weights, bool require_same_rows)
+{
+    if (weights.empty())
+        return false;
+
+    const auto* first = weights.front();
+    if (!first || first->ne[0] <= 0 || first->ne[1] <= 0 || first->ne[2] != 1 || first->ne[3] != 1)
+        return false;
+
+    const auto type = first->type;
+    const auto row_size = ggml_row_size(type, first->ne[0]);
+
+    for (const auto* weight : weights)
+    {
+        if (!weight
+            || weight->type != type
+            || weight->ne[0] != first->ne[0]
+            || weight->ne[1] <= 0
+            || weight->ne[2] != 1
+            || weight->ne[3] != 1)
+            return false;
+        if (require_same_rows && weight->ne[1] != first->ne[1])
+            return false;
+        if (!ggml_is_contiguous(weight)
+            || weight->nb[1] != row_size
+            || ggml_nbytes(weight) != row_size * static_cast<size_t>(weight->ne[1]))
+            return false;
+    }
+
+    return true;
+}
+
+void BasicModule::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_TENSOR(weight);
     LOAD_OPTIONAL_TENSOR(bias);
 }
 
-void LayerNorm::OnLoad(gguf_loader& loader, const std::string& prefix)
+void LayerNorm::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_OPTIONAL_TENSOR(weight);
     LOAD_OPTIONAL_TENSOR(bias);
 }
 
-void CausalConvPositionEmbedding::OnLoad(gguf_loader& loader, const std::string& prefix)
+void CausalConvPositionEmbedding::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE_EX("conv1.0", conv1);
     LOAD_SUBMODULE_EX("conv2.0", conv2);
 }
 
-void InputEmbedding::OnLoad(gguf_loader& loader, const std::string& prefix)
+void InputEmbedding::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(proj);
     LOAD_SUBMODULE(conv_pos_embed);
 }
 
-void TimestepEmbedding::OnLoad(gguf_loader& loader, const std::string& prefix)
+void TimestepEmbedding::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE_EX("time_mlp.0", time_mlp_0);
     LOAD_SUBMODULE_EX("time_mlp.2", time_mlp_2);
 }
 
-void AdaLayerNormZero::OnLoad(gguf_loader& loader, const std::string& prefix)
+void AdaLayerNormZero::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
-    LOAD_SUBMODULE(linear);
+    constexpr std::array<int64_t, 2> plus_one_chunks = { 1, 4 };
+    load_adaln_linear(loader, combine_prefix(prefix, "linear"), linear, plus_one_chunks);
     LOAD_SUBMODULE(norm);
 }
 
-void Attention::OnLoad(gguf_loader& loader, const std::string& prefix)
+namespace
 {
-    LOAD_SUBMODULE(to_q);
-    LOAD_SUBMODULE(to_k);
-    LOAD_SUBMODULE(to_v);
-    LOAD_SUBMODULE_EX("to_out.0", to_out);
+struct linear_fusion_source
+{
+    std::string_view prefix;
+    const Linear* linear;
+};
+
+constexpr int64_t LOADER_INFO_LLM_WEIGHT_FUSION = 1;
+constexpr int64_t LOADER_INFO_DIT_WEIGHT_FUSION = 2;
 }
 
-void FeedForward::OnLoad(gguf_loader& loader, const std::string& prefix)
+static bool try_register_fused_projection(
+    gguf_loader& loader,
+    std::string_view prefix,
+    std::string_view fused_name,
+    const vector<linear_fusion_source>& sources,
+    Linear& target);
+
+void Attention::OnLoad(gguf_loader& loader, std::string_view prefix)
+{
+    const std::array<string, 3> subprefixes{
+        combine_prefix(prefix, "to_q"),
+        combine_prefix(prefix, "to_k"),
+        combine_prefix(prefix, "to_v"),
+    };
+
+    proj.separate.to_q.OnLoad(loader, subprefixes[0]);
+    proj.separate.to_k.OnLoad(loader, subprefixes[1]);
+    proj.separate.to_v.OnLoad(loader, subprefixes[2]);
+    to_out.OnLoad(loader, combine_prefix(prefix, "to_out.0"));
+
+    qkv_layout = AttentionQkvLayout::separate;
+    q_rows = proj.separate.to_q.weight->ne[1];
+    k_rows = proj.separate.to_k.weight->ne[1];
+    v_rows = proj.separate.to_v.weight->ne[1];
+
+    if (!loader.get_info(LOADER_INFO_DIT_WEIGHT_FUSION, 0))
+        return;
+
+    const vector<linear_fusion_source> qkv_sources{
+        { subprefixes[0], &proj.separate.to_q },
+        { subprefixes[1], &proj.separate.to_k },
+        { subprefixes[2], &proj.separate.to_v },
+    };
+    if (try_register_fused_projection(loader, prefix, "to_qkv", qkv_sources, proj.qkv.to_qkv))
+    {
+        qkv_layout = AttentionQkvLayout::qkv;
+        return;
+    }
+
+    const vector<linear_fusion_source> qk_sources{
+        { subprefixes[0], &proj.separate.to_q },
+        { subprefixes[1], &proj.separate.to_k },
+    };
+    if (try_register_fused_projection(loader, prefix, "to_qk", qk_sources, proj.qk_v.to_qk))
+    {
+        qkv_layout = AttentionQkvLayout::qk_v;
+        return;
+    }
+
+    const vector<linear_fusion_source> qv_sources{
+        { subprefixes[0], &proj.separate.to_q },
+        { subprefixes[2], &proj.separate.to_v },
+    };
+    if (try_register_fused_projection(loader, prefix, "to_qv", qv_sources, proj.qv_k.to_qv))
+    {
+        qkv_layout = AttentionQkvLayout::qv_k;
+        return;
+    }
+
+    const vector<linear_fusion_source> kv_sources{
+        { subprefixes[1], &proj.separate.to_k },
+        { subprefixes[2], &proj.separate.to_v },
+    };
+    if (try_register_fused_projection(loader, prefix, "to_kv", kv_sources, proj.q_kv.to_kv))
+    {
+        qkv_layout = AttentionQkvLayout::q_kv;
+        return;
+    }
+}
+
+void FeedForward::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE_EX("ff.0.0", ff_0_0);
     LOAD_SUBMODULE_EX("ff.2", ff_2);
 }
 
-void DiTBlock::OnLoad(gguf_loader& loader, const std::string& prefix)
+void DiTBlock::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(attn_norm);
     LOAD_SUBMODULE(attn);
@@ -235,13 +386,14 @@ void DiTBlock::OnLoad(gguf_loader& loader, const std::string& prefix)
     LOAD_SUBMODULE(ff);
 }
 
-void AdaLayerNorm_Final::OnLoad(gguf_loader& loader, const std::string& prefix)
+void AdaLayerNorm_Final::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
-    LOAD_SUBMODULE(linear);
+    constexpr std::array<int64_t, 1> plus_one_chunks = { 0 };
+    load_adaln_linear(loader, combine_prefix(prefix, "linear"), linear, plus_one_chunks);
     LOAD_SUBMODULE(norm);
 }
 
-void DiT::OnLoad(gguf_loader& loader, const std::string& prefix)
+void DiT::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(time_embed);
     LOAD_SUBMODULE(input_embed);
@@ -256,7 +408,7 @@ void DiT::OnLoad(gguf_loader& loader, const std::string& prefix)
     for (int i = 0; i != depth; ++i)
     {
         auto& block = transformer_blocks[i];
-        auto name = std::format("{}.transformer_blocks.{}", prefix, i);
+        auto name = format_pooled("{}.transformer_blocks.{}", prefix, i);
         block.OnLoad(loader, name);
         block.attn.heads = heads;
     }
@@ -265,7 +417,7 @@ void DiT::OnLoad(gguf_loader& loader, const std::string& prefix)
     LOAD_SUBMODULE(proj_out);
 }
 
-void CausalConditionalCFM::OnLoad(gguf_loader& loader, const std::string& prefix)
+void CausalConditionalCFM::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(estimator);
 
@@ -276,7 +428,7 @@ void CausalConditionalCFM::OnLoad(gguf_loader& loader, const std::string& prefix
         t_span[i] = 1.f - std::cos(0.5f * 3.14159265358979323846f * i / diffusion_steps);
 }
 
-void PreLookaheadLayer::OnLoad(gguf_loader& loader, const std::string& prefix)
+void PreLookaheadLayer::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_METADATA(pre_lookahead_len);
 
@@ -284,7 +436,7 @@ void PreLookaheadLayer::OnLoad(gguf_loader& loader, const std::string& prefix)
     LOAD_SUBMODULE(conv2);
 }
 
-void CausalMaskedDiffWithDiT::OnLoad(gguf_loader& loader, const std::string& prefix)
+void CausalMaskedDiffWithDiT::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_METADATA(token_mel_ratio);
 
@@ -294,7 +446,7 @@ void CausalMaskedDiffWithDiT::OnLoad(gguf_loader& loader, const std::string& pre
     LOAD_SUBMODULE(decoder);
 }
 
-void CausalConvRNNF0Predictor::OnLoad(gguf_loader& loader, const std::string& prefix)
+void CausalConvRNNF0Predictor::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE_EX("condnet.0", condnet_0);
     LOAD_SUBMODULE_EX("condnet.2", condnet_2);
@@ -304,22 +456,43 @@ void CausalConvRNNF0Predictor::OnLoad(gguf_loader& loader, const std::string& pr
     LOAD_SUBMODULE(classifier);
 }
 
-void SourceModuleHnNSF::OnLoad(gguf_loader& loader, const std::string& prefix)
+void SourceModuleHnNSF::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(l_linear);
 }
 
-void Snake::OnLoad(gguf_loader& loader, const std::string& prefix)
+void Snake::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
-    LOAD_TENSOR(alpha);
+    // alpha is clamped against division by zero at load time, so the graph can use a
+    // plain reciprocal. Both the clamped alpha and its inverse are derived copies: the
+    // source tensor may live in the read-only file mapping, and the upload path then
+    // does not need a special epsilon adjustment.
+    auto* source = loader.get_gguf_tensor(prefix, "alpha");
+    GGML_ASSERT(source->type == GGML_TYPE_F32);
 
-    set_tensor_eps(alpha, 1e-6f);
+    const auto* data = static_cast<const float*>(ggml_get_data(source));
+    const auto count = static_cast<size_t>(ggml_nelements(source));
+    const std::array<int64_t, GGML_MAX_DIMS> inv_ne = { 1, static_cast<int64_t>(count), 1, 1 };
+
+    std::array<int64_t, GGML_MAX_DIMS> alpha_ne{};
+    std::copy_n(source->ne, GGML_MAX_DIMS, alpha_ne.begin());
+
+    std::vector<float> alpha_data(count);
+    std::vector<float> inv_alpha_data(count);
+    for (size_t i = 0; i != count; ++i)
+    {
+        alpha_data[i] = std::abs(data[i]) < no_div_by_zero ? no_div_by_zero : data[i];
+        inv_alpha_data[i] = 1.0f / alpha_data[i];
+    }
+
+    loader.register_derived_tensor(prefix, "alpha", &alpha, alpha_ne, std::move(alpha_data), true);
+    loader.register_derived_tensor(prefix, "inv_alpha", &inv_alpha, inv_ne, std::move(inv_alpha_data));
 }
 
-void ResBlock::OnLoad(gguf_loader& loader, const std::string& prefix)
+void ResBlock::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     int64_t id;
-    GGML_ASSERT(loader.find_metadata_key(combine_prefix(prefix, "dilations").c_str(), id));
+    GGML_ASSERT(loader.find_metadata_key(combine_prefix(prefix, "dilations"), id));
     GGML_ASSERT(loader.parser.arr_type(id) == GGUF_TYPE_INT32);
 
     const auto n_dilations = loader.parser.arr_n(id);
@@ -333,14 +506,14 @@ void ResBlock::OnLoad(gguf_loader& loader, const std::string& prefix)
         conv2.causal_type = CausalConv1d::causal_type_t::left;
         conv2.d = 1;
 
-        LOAD_SUBMODULE_EX(std::format("convs1.{}", i).c_str(), conv1);
-        LOAD_SUBMODULE_EX(std::format("convs2.{}", i).c_str(), conv2);
-        LOAD_SUBMODULE_EX(std::format("activations1.{}", i).c_str(), snk1);
-        LOAD_SUBMODULE_EX(std::format("activations2.{}", i).c_str(), snk2);
+        LOAD_SUBMODULE_EX(format_pooled("convs1.{}", i), conv1);
+        LOAD_SUBMODULE_EX(format_pooled("convs2.{}", i), conv2);
+        LOAD_SUBMODULE_EX(format_pooled("activations1.{}", i), snk1);
+        LOAD_SUBMODULE_EX(format_pooled("activations2.{}", i), snk2);
     }
 }
 
-void CausalHiFTGenerator::OnLoad(gguf_loader& loader, const std::string& prefix)
+void CausalHiFTGenerator::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(f0_predictor);
     LOAD_SUBMODULE(m_source);
@@ -360,7 +533,7 @@ void CausalHiFTGenerator::OnLoad(gguf_loader& loader, const std::string& prefix)
     GGML_ASSERT(loader.get_metadata(prefix, "istft_params.hop_len", hop_len));
 
     int64_t id;
-    GGML_ASSERT(loader.find_metadata_key(combine_prefix(prefix, "upsample_rates").c_str(), id));
+    GGML_ASSERT(loader.find_metadata_key(combine_prefix(prefix, "upsample_rates"), id));
     GGML_ASSERT(loader.parser.arr_type(id) == GGUF_TYPE_INT32);
 
     auto layers = loader.parser.arr_n(id);
@@ -374,7 +547,7 @@ void CausalHiFTGenerator::OnLoad(gguf_loader& loader, const std::string& prefix)
         int upsample_rate = upsample_rates[i];
         scale_factor *= upsample_rate;
         up.s = upsample_rate;
-        LOAD_SUBMODULE_EX(std::format("ups.{}", i).c_str(), up);
+        LOAD_SUBMODULE_EX(format_pooled("ups.{}", i), up);
     }
     
     source_downs.resize(layers);
@@ -387,8 +560,8 @@ void CausalHiFTGenerator::OnLoad(gguf_loader& loader, const std::string& prefix)
             down->s *= rate;
         source_downs[i].reset(down);
 
-        LOAD_SUBMODULE_EX(std::format("source_downs.{}", i).c_str(), *down);
-        LOAD_SUBMODULE_EX(std::format("source_resblocks.{}", i).c_str(), source_resblocks[i]);
+        LOAD_SUBMODULE_EX(format_pooled("source_downs.{}", i), *down);
+        LOAD_SUBMODULE_EX(format_pooled("source_resblocks.{}", i), source_resblocks[i]);
     }
     // Final block.
     {
@@ -398,40 +571,270 @@ void CausalHiFTGenerator::OnLoad(gguf_loader& loader, const std::string& prefix)
         conv->causal_type = CausalConv1d::causal_type_t::left;
         source_downs[layer_idx].reset(conv);
 
-        LOAD_SUBMODULE_EX(std::format("source_downs.{}", layer_idx).c_str(), *conv);
-        LOAD_SUBMODULE_EX(std::format("source_resblocks.{}", layer_idx).c_str(), source_resblocks[layer_idx]);
+        LOAD_SUBMODULE_EX(format_pooled("source_downs.{}", layer_idx), *conv);
+        LOAD_SUBMODULE_EX(format_pooled("source_resblocks.{}", layer_idx), source_resblocks[layer_idx]);
     }
 
     layers *= num_kernels;
     resblocks.resize(layers);
     for (size_t i = 0; i != layers; ++i)
-        LOAD_SUBMODULE_EX(std::format("resblocks.{}", i).c_str(), resblocks[i]);
+        LOAD_SUBMODULE_EX(format_pooled("resblocks.{}", i), resblocks[i]);
 
     LOAD_SUBMODULE(conv_post);
     conv_post.causal_type = CausalConv1d::causal_type_t::left;
 }
 
-void Qwen2MLP::OnLoad(gguf_loader& loader, const std::string& prefix)
+static void append_tensor_bytes(std::vector<uint8_t>& bytes, const ggml_tensor* tensor)
+{
+    const auto size = ggml_nbytes(tensor);
+    const auto old = bytes.size();
+    bytes.resize(old + size);
+    std::memcpy(bytes.data() + old, ggml_get_data(tensor), size);
+}
+
+static bool can_fuse_linears(
+    const vector<linear_fusion_source>& sources,
+    bool require_same_rows,
+    ggml_type* type,
+    int64_t* ne0,
+    int64_t* total_rows)
+{
+    vector<ggml_tensor*> weights;
+    weights.reserve(sources.size());
+    for (const auto& source : sources)
+        weights.push_back(source.linear->weight);
+
+    if (!can_fuse_weight_group(std::span(weights), require_same_rows))
+        return false;
+
+    *type = weights.front()->type;
+    *ne0 = weights.front()->ne[0];
+    *total_rows = 0;
+    for (auto* weight : weights)
+        *total_rows += weight->ne[1];
+    return true;
+}
+
+static std::vector<uint8_t> fused_weight_bytes(const vector<linear_fusion_source>& sources)
+{
+    std::vector<uint8_t> bytes;
+    size_t total = 0;
+    for (const auto& source : sources)
+        total += ggml_nbytes(source.linear->weight);
+
+    bytes.reserve(total);
+    for (const auto& source : sources)
+        append_tensor_bytes(bytes, source.linear->weight);
+    return bytes;
+}
+
+static std::vector<float> fused_bias_bytes(const vector<linear_fusion_source>& sources, int64_t total_rows)
+{
+    bool any_bias = false;
+    std::vector<float> bias(static_cast<size_t>(total_rows), 0.0f);
+    int64_t offset = 0;
+
+    for (const auto& source : sources)
+    {
+        const auto rows = source.linear->weight->ne[1];
+        const auto* tensor = source.linear->bias;
+        if (tensor)
+        {
+            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_nelements(tensor) == rows);
+            std::memcpy(bias.data() + offset, ggml_get_data(tensor), sizeof(float) * static_cast<size_t>(rows));
+            any_bias = true;
+        }
+
+        offset += rows;
+    }
+
+    if (!any_bias)
+        return {};
+    return bias;
+}
+
+static void register_fused_linear(
+    gguf_loader& loader,
+    std::string_view prefix,
+    std::string_view name,
+    Linear& target,
+    ggml_type type,
+    int64_t ne0,
+    int64_t total_rows,
+    std::vector<uint8_t>&& weight_bytes,
+    std::vector<float>&& bias_data)
+{
+    target.weight = nullptr;
+    target.bias = nullptr;
+
+    loader.register_derived_tensor(
+        prefix,
+        format_pooled("{}.weight", name).c_str(),
+        &target.weight,
+        type,
+        { ne0, total_rows, 1, 1 },
+        std::move(weight_bytes),
+        true);
+
+    if (!bias_data.empty())
+    {
+        loader.register_derived_tensor(
+            prefix,
+            format_pooled("{}.bias", name).c_str(),
+            &target.bias,
+            { total_rows, 1, 1, 1 },
+            std::move(bias_data),
+            true);
+    }
+}
+
+static bool try_register_fused_projection(
+    gguf_loader& loader,
+    std::string_view prefix,
+    std::string_view fused_name,
+    const vector<linear_fusion_source>& sources,
+    Linear& target)
+{
+    ggml_type type;
+    int64_t ne0;
+    int64_t total_rows;
+    if (!can_fuse_linears(sources, false, &type, &ne0, &total_rows))
+        return false;
+
+    auto weight_bytes = fused_weight_bytes(sources);
+    auto bias_data = fused_bias_bytes(sources, total_rows);
+
+    for (const auto& source : sources)
+        loader.unregister_module(source.prefix);
+
+    register_fused_linear(
+        loader,
+        prefix,
+        fused_name,
+        target,
+        type,
+        ne0,
+        total_rows,
+        std::move(weight_bytes),
+        std::move(bias_data));
+    return true;
+}
+
+void Qwen2MLP::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(gate_proj);
     LOAD_SUBMODULE(up_proj);
     LOAD_SUBMODULE(down_proj);
+
+    gate_up_fused = false;
+    if (!loader.get_info(LOADER_INFO_LLM_WEIGHT_FUSION, 0))
+        return;
+
+    const std::array<string, 2> subprefixes{
+        combine_prefix(prefix, "gate_proj"),
+        combine_prefix(prefix, "up_proj"),
+    };
+    const vector<linear_fusion_source> sources{
+        { subprefixes[0], &gate_proj },
+        { subprefixes[1], &up_proj },
+    };
+
+    ggml_type type;
+    int64_t ne0;
+    int64_t total_rows;
+    if (!can_fuse_linears(sources, true, &type, &ne0, &total_rows))
+        return;
+
+    auto weight_bytes = fused_weight_bytes(sources);
+    std::vector<float> bias_data;
+
+    for (const auto& source : sources)
+        loader.unregister_module(source.prefix);
+
+    register_fused_linear(
+        loader,
+        prefix,
+        "gate_up_proj",
+        gate_up_proj,
+        type,
+        ne0,
+        total_rows,
+        std::move(weight_bytes),
+        std::move(bias_data));
+    gate_up_fused = true;
 }
 
-void Qwen2RMSNorm::OnLoad(gguf_loader& loader, const std::string& prefix)
+void Qwen2RMSNorm::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_TENSOR(weight);
 }
 
-void Qwen2Attention::OnLoad(gguf_loader& loader, const std::string& prefix)
+void Qwen2Attention::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
-    LOAD_SUBMODULE(q_proj);
-    LOAD_SUBMODULE(k_proj);
-    LOAD_SUBMODULE(v_proj);
-    LOAD_SUBMODULE(o_proj);
+    const std::array<string, 3> subprefixes{
+        combine_prefix(prefix, "q_proj"),
+        combine_prefix(prefix, "k_proj"),
+        combine_prefix(prefix, "v_proj"),
+    };
+    auto o_name = combine_prefix(prefix, "o_proj");
+
+    proj.separate.q_proj.OnLoad(loader, subprefixes[0]);
+    proj.separate.k_proj.OnLoad(loader, subprefixes[1]);
+    proj.separate.v_proj.OnLoad(loader, subprefixes[2]);
+    o_proj.OnLoad(loader, o_name);
+
+    qkv_layout = AttentionQkvLayout::separate;
+    q_rows = proj.separate.q_proj.weight->ne[1];
+    k_rows = proj.separate.k_proj.weight->ne[1];
+    v_rows = proj.separate.v_proj.weight->ne[1];
+
+    if (!loader.get_info(LOADER_INFO_LLM_WEIGHT_FUSION, 0))
+        return;
+
+    const vector<linear_fusion_source> qkv_sources{
+        { subprefixes[0], &proj.separate.q_proj },
+        { subprefixes[1], &proj.separate.k_proj },
+        { subprefixes[2], &proj.separate.v_proj },
+    };
+    if (try_register_fused_projection(loader, prefix, "qkv", qkv_sources, proj.qkv.qkv_proj))
+    {
+        qkv_layout = AttentionQkvLayout::qkv;
+        return;
+    }
+
+    const vector<linear_fusion_source> qk_sources{
+        { subprefixes[0], &proj.separate.q_proj },
+        { subprefixes[1], &proj.separate.k_proj },
+    };
+    if (try_register_fused_projection(loader, prefix, "qk", qk_sources, proj.qk_v.qk_proj))
+    {
+        qkv_layout = AttentionQkvLayout::qk_v;
+        return;
+    }
+
+    const vector<linear_fusion_source> qv_sources{
+        { subprefixes[0], &proj.separate.q_proj },
+        { subprefixes[2], &proj.separate.v_proj },
+    };
+    if (try_register_fused_projection(loader, prefix, "qv", qv_sources, proj.qv_k.qv_proj))
+    {
+        qkv_layout = AttentionQkvLayout::qv_k;
+        return;
+    }
+
+    const vector<linear_fusion_source> kv_sources{
+        { subprefixes[1], &proj.separate.k_proj },
+        { subprefixes[2], &proj.separate.v_proj },
+    };
+    if (try_register_fused_projection(loader, prefix, "kv", kv_sources, proj.q_kv.kv_proj))
+    {
+        qkv_layout = AttentionQkvLayout::q_kv;
+        return;
+    }
 }
 
-void Qwen2DecoderLayer::OnLoad(gguf_loader& loader, const std::string& prefix)
+void Qwen2DecoderLayer::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_SUBMODULE(self_attn);
     LOAD_SUBMODULE(mlp);
@@ -439,7 +842,7 @@ void Qwen2DecoderLayer::OnLoad(gguf_loader& loader, const std::string& prefix)
     LOAD_SUBMODULE(post_attention_layernorm);
 }
 
-void CosyVoice3LM::OnLoad(gguf_loader& loader, const std::string& prefix)
+void CosyVoice3LM::OnLoad(gguf_loader& loader, std::string_view prefix)
 {
     LOAD_TENSOR_EX("embed_tokens.weight", embed_tokens_weight);
     LOAD_TENSOR_EX("speech_embedding.weight", speech_embedding_weight);
@@ -462,8 +865,8 @@ void CosyVoice3LM::OnLoad(gguf_loader& loader, const std::string& prefix)
     for (int i = 0; i != num_hidden_layers; ++i)
     {
         auto& layer = layers[i];
-        auto name = std::format("{}.{}", layers_prefix, i);
-        LOAD_SUBMODULE_EX(name.c_str(), layer);
+        auto name = format_pooled("{}.{}", layers_prefix, i);
+        LOAD_SUBMODULE_EX(name, layer);
     }
 }
 
@@ -478,6 +881,8 @@ static ggml_type cosyvoice_kv_cache_type_to_ggml(cosyvoice_kv_cache_type_t t)
     case COSYVOICE_KV_CACHE_TYPE_Q5_0: return GGML_TYPE_Q5_0;
     case COSYVOICE_KV_CACHE_TYPE_Q4_1: return GGML_TYPE_Q4_1;
     case COSYVOICE_KV_CACHE_TYPE_Q4_0: return GGML_TYPE_Q4_0;
+    case COSYVOICE_KV_CACHE_TYPE_BF16: return GGML_TYPE_BF16;
+    case COSYVOICE_KV_CACHE_TYPE_F8_E4M3: return GGML_TYPE_F8_E4M3;
     default: GGML_ABORT("unexpected kv cache type");
     }
 }
@@ -493,6 +898,8 @@ static cosyvoice_kv_cache_type_t cosyvoice_ggml_to_kv_cache_type(ggml_type t)
     case GGML_TYPE_Q5_0: return COSYVOICE_KV_CACHE_TYPE_Q5_0;
     case GGML_TYPE_Q4_1: return COSYVOICE_KV_CACHE_TYPE_Q4_1;
     case GGML_TYPE_Q4_0: return COSYVOICE_KV_CACHE_TYPE_Q4_0;
+    case GGML_TYPE_BF16: return COSYVOICE_KV_CACHE_TYPE_BF16;
+    case GGML_TYPE_F8_E4M3: return COSYVOICE_KV_CACHE_TYPE_F8_E4M3;
     default: GGML_ABORT("unexpected ggml type for kv cache");
     }
 }
@@ -507,6 +914,8 @@ static ggml_type cosyvoice_get_kv_fallback_type(ggml_type t)
     case GGML_TYPE_Q5_1: return GGML_TYPE_Q8_0;
     case GGML_TYPE_Q8_0: return GGML_TYPE_F16;
     case GGML_TYPE_F16:  return GGML_TYPE_F32;
+    case GGML_TYPE_BF16: return GGML_TYPE_F16;
+    case GGML_TYPE_F8_E4M3: return GGML_TYPE_Q8_0;
     default: GGML_ABORT("fatal error");
     }
 }
@@ -535,7 +944,7 @@ union kv_cache_type_union
 static std::tuple<ggml_type, ggml_type> cosyvoice_check_kv_cache_types(
     ggml_context* ctx, ggml_backend_t backend,
     bool& fattn, int num_attn_heads, int num_kv_heads,
-    const Linear& q_proj, const Linear& k_proj, const Linear& v_proj,
+    int64_t q_rows, int64_t k_rows, int64_t v_rows,
     bool kv_fallback, kv_cache_type_union& kv_type_union)
 {
     ggml_type k_type, v_type;
@@ -544,11 +953,11 @@ static std::tuple<ggml_type, ggml_type> cosyvoice_check_kv_cache_types(
     {
         auto fattn_check = [&](ggml_type check_k, ggml_type check_v) -> bool
         {
-            const auto k_head_dim = k_proj.weight->ne[1] / num_kv_heads;
-            const auto v_head_dim = v_proj.weight->ne[1] / num_kv_heads;
+            const auto k_head_dim = k_rows / num_kv_heads;
+            const auto v_head_dim = v_rows / num_kv_heads;
 
             auto position_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-            auto q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, q_proj.weight->ne[1] / num_attn_heads, 1, num_attn_heads, 1);
+            auto q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, q_rows / num_attn_heads, 1, num_attn_heads, 1);
             auto k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_head_dim * num_kv_heads, 1, 1);
             auto v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, v_head_dim * num_kv_heads, 1, 1);
             auto cached_k = ggml_new_tensor_3d(ctx, check_k, k_head_dim * num_kv_heads, 1, 1);
@@ -642,11 +1051,11 @@ static std::tuple<ggml_type, ggml_type> cosyvoice_check_kv_cache_types(
         {
             if (ggml_is_quantized(check_v)) return false;
 
-            const auto k_head_dim = k_proj.weight->ne[1] / num_kv_heads;
-            const auto v_head_dim = v_proj.weight->ne[1] / num_kv_heads;
+            const auto k_head_dim = k_rows / num_kv_heads;
+            const auto v_head_dim = v_rows / num_kv_heads;
 
             auto position_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-            auto q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, q_proj.weight->ne[1] / num_attn_heads, 1, num_attn_heads, 1);
+            auto q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, q_rows / num_attn_heads, 1, num_attn_heads, 1);
             auto k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_head_dim * num_kv_heads, 1, 1);
             auto cached_k = ggml_new_tensor_3d(ctx, check_k, k_head_dim * num_kv_heads, 1, 1);
 
@@ -770,7 +1179,7 @@ void cosyvoice_model_3::load(gguf_loader& loader)
         if (diffusion_steps > CausalConditionalCFM::MAX_DIFFUSION_STEPS)
         {
             cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN,
-                std::format("decoder.diffusion_steps {} clamped to the maximum of {}.\n", diffusion_steps, CausalConditionalCFM::MAX_DIFFUSION_STEPS).c_str());
+                format_pooled("decoder.diffusion_steps {} clamped to the maximum of {}.\n", diffusion_steps, CausalConditionalCFM::MAX_DIFFUSION_STEPS).c_str());
             diffusion_steps = CausalConditionalCFM::MAX_DIFFUSION_STEPS;
         }
         flow.decoder.diffusion_steps = diffusion_steps;
@@ -794,15 +1203,74 @@ void cosyvoice_model_3::load(gguf_loader& loader)
     }
 
 
+    // Weight fusion copies rows out of the GGUF file into new tensors, which is
+    // incompatible with zero-copy weight views over host memory.
+    const auto weight_fusion_requested = [](const char* env_name, bool requested)
+    {
+        const char* env = std::getenv(env_name);
+        const bool disabled_by_env = env && *env && std::strcmp(env, "0") == 0;
+        return requested && !disabled_by_env;
+    };
+
+    loader.set_info(LOADER_INFO_LLM_WEIGHT_FUSION,
+        (weight_fusion_requested("COSYVOICE_LLM_WEIGHT_FUSION", shared->params.llm_weight_fusion) && !shared->host_alias) ? 1 : 0);
+    loader.set_info(LOADER_INFO_DIT_WEIGHT_FUSION,
+        (weight_fusion_requested("COSYVOICE_DIT_WEIGHT_FUSION", shared->params.dit_weight_fusion) && !shared->host_alias) ? 1 : 0);
+
     flow.OnLoad(loader, {});
     hift.OnLoad(loader, {});
     llm.OnLoad(loader, {});
+
+    std::array<size_t, 4> attention_group_counts{};
+    size_t fusion_group_count = 0;
+    size_t gate_up_group_count = 0;
+    for (const auto& layer : llm.layers)
+    {
+        const auto layout = layer.self_attn.qkv_layout;
+        if (layout != AttentionQkvLayout::separate)
+        {
+            ++fusion_group_count;
+            ++attention_group_counts[static_cast<size_t>(layout) - static_cast<size_t>(AttentionQkvLayout::qkv)];
+        }
+        if (layer.mlp.gate_up_fused)
+        {
+            ++fusion_group_count;
+            ++gate_up_group_count;
+        }
+    }
+
+    if (fusion_group_count != 0)
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
+            "llm: fusing {} weight groups (attention qkv={} qk_v={} qv_k={} q_kv={}, gate_up={})\n",
+            fusion_group_count,
+            attention_group_counts[0], attention_group_counts[1],
+            attention_group_counts[2], attention_group_counts[3],
+            gate_up_group_count).c_str());
+
+    std::array<size_t, 4> dit_attention_group_counts{};
+    size_t dit_fusion_group_count = 0;
+    for (const auto& block : flow.decoder.estimator.transformer_blocks)
+    {
+        const auto layout = block.attn.qkv_layout;
+        if (layout != AttentionQkvLayout::separate)
+        {
+            ++dit_fusion_group_count;
+            ++dit_attention_group_counts[static_cast<size_t>(layout) - static_cast<size_t>(AttentionQkvLayout::qkv)];
+        }
+    }
+
+    if (dit_fusion_group_count != 0)
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
+            "dit: fusing {} attention weight groups (qkv={} qk_v={} qv_k={} q_kv={})\n",
+            dit_fusion_group_count,
+            dit_attention_group_counts[0], dit_attention_group_counts[1],
+            dit_attention_group_counts[2], dit_attention_group_counts[3]).c_str());
 
     auto& tensors = loader.tensors;
 
     ggml_init_params params =
     {
-        .mem_size = (tensors.size() + 6 + 2 * shared->params.n_workers) * ggml_tensor_overhead(),
+        .mem_size = (tensors.size() + loader.derived_tensors.size() + 6 + 2 * shared->params.n_workers) * ggml_tensor_overhead(),
         .mem_buffer = nullptr,
         .no_alloc = true
     };
@@ -822,15 +1290,70 @@ void cosyvoice_model_3::load(gguf_loader& loader)
     auto buft = ggml_backend_get_default_buffer_type(backend);
     auto alignment = ggml_backend_buft_get_alignment(buft);
 
+    const auto has_f8_weights = std::any_of(tensors.begin(), tensors.end(),
+        [](const auto& entry) { return (*entry.second)->type == GGML_TYPE_F8_E4M3; })
+        || std::any_of(loader.derived_tensors.begin(), loader.derived_tensors.end(),
+            [](const auto& derived) { return derived.type == GGML_TYPE_F8_E4M3; });
+    if (has_f8_weights && !supports_mul_mat(backend, worker->ctx0.get(), GGML_TYPE_F8_E4M3))
+    {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(ggml_backend_get_device(backend), &props);
+        throw std::runtime_error(std::format(
+            "The model contains F8_E4M3 weight tensors, but the {} backend does not support "
+            "matrix multiplication with F8_E4M3 weights. Re-quantize the model with a type "
+            "supported by this backend (for example F16 or Q8_0).\n",
+            props.name));
+    }
+
+    // When the weights point into host memory (a file mapping or a caller-owned buffer
+    // from a zero-copy in-memory load), they can be used in place: the host buffer below
+    // wraps that memory and tensors point into it without an upload. Only the CPU device
+    // advertises buffer_from_host_ptr; GPUs keep using the copy path. The alias was
+    // aligned and range-checked against the parsed tensors before loading started.
+
+    if (shared->host_alias)
+    {
+        size_t max_tensor_size = 0;
+        for (const auto& [name, tensor] : tensors)
+            max_tensor_size = std::max(max_tensor_size, ggml_nbytes(*tensor));
+
+        shared->host_buffer.reset(ggml_backend_dev_buffer_from_host_ptr(
+            ggml_backend_get_device(backend),
+            const_cast<void*>(shared->host_alias),
+            shared->host_alias_size,
+            max_tensor_size));
+        if (!shared->host_buffer)
+            throw std::runtime_error("Failed to map the model weights from host memory.\n");
+    }
+
     const int mel_dim = flow.decoder.estimator.mel_dim;
+    auto query_alloc_size = [&](ggml_type type, const std::array<int64_t, GGML_MAX_DIMS>& ne)
+    {
+        ggml_init_params probe_params =
+        {
+            .mem_size = 4 * ggml_tensor_overhead(),
+            .mem_buffer = nullptr,
+            .no_alloc = true
+        };
+        ggml_context_ptr probe(ggml_init(probe_params));
+        if (!probe)
+            throw std::runtime_error("Failed to create a probe context for a derived tensor.\n");
+        auto tensor = ggml_new_tensor(probe.get(), type, GGML_MAX_DIMS, ne.data());
+        return ggml_backend_buft_get_alloc_size(buft, tensor);
+    };
+
     size_t mem_size = get_aligned_size(sizeof(float) * half_dim, alignment)
         + get_aligned_size(sizeof(float) * (hift.nfft / 2 + 1), alignment)
+        + get_aligned_size(sizeof(float) * (hift.nfft / 2 + 1) * hift.nfft, alignment) * 2
         + get_aligned_size(sizeof(float) * (hift.nfft / 2 + 1) * hift.nfft, alignment) * 2
         + get_aligned_size(sizeof(int) * shared->params.n_batch, alignment) * shared->params.n_workers;
     for (const auto& [name, tensor] : tensors)
         if (tensor != &llm.embed_tokens_weight
-            && tensor != &llm.speech_embedding_weight)
+            && tensor != &llm.speech_embedding_weight
+            && !shared->host_alias)
             mem_size += get_aligned_size(ggml_backend_buft_get_alloc_size(buft, *tensor), alignment);
+    for (const auto& derived : loader.derived_tensors)
+        mem_size += get_aligned_size(query_alloc_size(derived.type, derived.ne), alignment);
 
     // Split the packed weights over as many buffers as needed: some backends
     // cannot create a single allocation above a device limit (reported through
@@ -849,23 +1372,22 @@ void cosyvoice_model_3::load(gguf_loader& loader)
         if (ec == std::errc{} && ptr == end)
         {
             max_buffer_size = requested != 0 ? requested : std::numeric_limits<size_t>::max();
-            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, std::format(
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
                 "weights: max buffer size overridden to {} bytes (COSYVOICE_MAX_WEIGHT_BUFFER_SIZE)\n",
                 max_buffer_size).c_str());
 
             constexpr size_t small_buffer_warn_bytes = 64ull * 1024ull * 1024ull;
             if (requested != 0 && requested < small_buffer_warn_bytes)
-                cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+                cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, format_pooled(
                     "weights: COSYVOICE_MAX_WEIGHT_BUFFER_SIZE={} is very small; this creates many device "
                     "buffers and can slow down loading or fragment device memory.\n", requested).c_str());
         }
         else
-            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, std::format(
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, format_pooled(
                 "weights: ignoring invalid COSYVOICE_MAX_WEIGHT_BUFFER_SIZE=\"{}\"\n", env).c_str());
     }
 
-    auto& device_buffers = shared->buffers;
-    device_buffers.clear();
+    vector<ggml_backend_buffer_ptr> device_buffers;
     size_t device_bytes_left = device_total;
     size_t device_buffer_used = 0;
     size_t device_buffer_capacity = 0;
@@ -918,15 +1440,16 @@ void cosyvoice_model_3::load(gguf_loader& loader)
 
     shared->ctx.reset(ggml_init(params));
 
-    mem_size = ggml_backend_buft_get_alloc_size(ggml_backend_cpu_buffer_type(), llm.embed_tokens_weight)
-        + ggml_backend_buft_get_alloc_size(ggml_backend_cpu_buffer_type(), llm.speech_embedding_weight)
-        + sizeof(float) * hift.nfft;
+    mem_size = sizeof(float) * hift.nfft;
+    if (!shared->host_alias)
+        mem_size += ggml_backend_buft_get_alloc_size(ggml_backend_cpu_buffer_type(), llm.embed_tokens_weight)
+            + ggml_backend_buft_get_alloc_size(ggml_backend_cpu_buffer_type(), llm.speech_embedding_weight);
     shared->cpu_buffer.reset(ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(cpu_backend), mem_size));
     auto cpu_buffer_base = reinterpret_cast<char*>(ggml_backend_buffer_get_base(shared->cpu_buffer.get()));
 
-    auto set_tensor = [&](ggml_tensor* tensor, const void* data, size_t size)
+    auto set_tensor = [&](ggml_tensor* tensor, const void* data, size_t size, size_t offset = 0)
     {
-        ggml_backend_tensor_set_async(backend, tensor, data, 0, size);
+        ggml_backend_tensor_set_async(backend, tensor, data, offset, size);
     };
     auto set_cpu_tensor = [&](ggml_tensor* tensor, const void* data, size_t size)
     {
@@ -945,38 +1468,36 @@ void cosyvoice_model_3::load(gguf_loader& loader)
         if (tensor == &llm.embed_tokens_weight
             || tensor == &llm.speech_embedding_weight)
         {
-            ggml_backend_tensor_alloc(shared->cpu_buffer.get(), new_tensor, cpu_buffer_base);
-            set_cpu_tensor(new_tensor, ggml_get_data(*tensor), tensor_size);
+            if (shared->host_alias)
+                ggml_backend_tensor_alloc(shared->host_buffer.get(), new_tensor, ggml_get_data(*tensor));
+            else
+            {
+                ggml_backend_tensor_alloc(shared->cpu_buffer.get(), new_tensor, cpu_buffer_base);
+                set_cpu_tensor(new_tensor, ggml_get_data(*tensor), tensor_size);
+            }
         }
+        else if (shared->host_alias)
+            ggml_backend_tensor_alloc(shared->host_buffer.get(), new_tensor, ggml_get_data(*tensor));
         else
         {
             alloc_device_tensor(new_tensor);
-
-            const auto eps = get_tensor_eps(*tensor);
-            if (eps == 0.f)
-                set_tensor(new_tensor, ggml_get_data(*tensor), tensor_size);
-            else
-            {
-                auto data = reinterpret_cast<const float*>(ggml_get_data(*tensor));
-                const auto nelements = ggml_nelements(*tensor);
-                std::unique_ptr<float[]> buffer;
-                for (int64_t i = 0; i != nelements; ++i)
-                    if (std::abs(data[i]) < eps)
-                    {
-                        if (!buffer)
-                        {
-                            buffer.reset(new float[nelements]);
-                            memcpy(buffer.get(), data, sizeof(float) * nelements);
-                        }
-
-                        buffer[i] = eps;
-                    }
-                set_tensor(new_tensor, buffer ? buffer.get() : data, tensor_size);
-            }
+            set_tensor(new_tensor, ggml_get_data(*tensor), tensor_size);
         }
 
         *tensor = new_tensor;
         ggml_set_param(*tensor);
+    }
+
+    for (const auto& derived : loader.derived_tensors)
+    {
+        auto tensor = ggml_new_tensor(shared->ctx.get(), derived.type, GGML_MAX_DIMS, derived.ne.data());
+        ggml_set_name(tensor, derived.name.c_str());
+        GGML_ASSERT(derived.data.size() == static_cast<size_t>(ggml_nbytes(tensor)));
+        alloc_device_tensor(tensor);
+        ggml_backend_tensor_set(tensor, derived.data.data(), 0, derived.data.size());
+        *derived.dest = tensor;
+        if (derived.is_parameter)
+            ggml_set_param(tensor);
     }
 
     hift.window = ggml_new_tensor_1d(shared->ctx.get(), GGML_TYPE_F32, hift.nfft);
@@ -986,7 +1507,14 @@ void cosyvoice_model_3::load(gguf_loader& loader)
     for (int i = 0; i != hift.nfft; ++i)
         reinterpret_cast<float*>(hift.window->data)[i] = (1.0f - std::cos(2.0f * 3.14159265358979323846f * i / hift.nfft)) / 2.f;
 
-    hift.fctx = create_fft_context(hift.nfft);
+    hift.sctx = create_stft_context(hift.nfft, shared->ctx.get(),
+        [&](ggml_tensor* tensor, void* data, size_t size)
+        {
+            alloc_device_tensor(tensor);
+            set_tensor(tensor, data, size);
+            ggml_set_param(tensor);
+            ggml_backend_synchronize(backend);
+        });
     hift.ictx = create_istft_context(hift.nfft, shared->ctx.get(),
         [&](ggml_tensor* tensor, void* data, size_t size)
         {
@@ -1005,7 +1533,7 @@ void cosyvoice_model_3::load(gguf_loader& loader)
         auto worker = workers + i;
 
         worker->position_ids = ggml_new_tensor_1d(shared->ctx.get(), GGML_TYPE_I32, shared->params.n_batch);
-        ggml_set_name(worker->position_ids, std::format("position_ids.{}", i).c_str());
+        ggml_set_name(worker->position_ids, format_pooled("position_ids.{}", i).c_str());
         alloc_device_tensor(worker->position_ids);
         ggml_set_param(worker->position_ids);
 
@@ -1021,10 +1549,14 @@ void cosyvoice_model_3::load(gguf_loader& loader)
     if (device_buffers.size() > 1)
         cosyvoice_call_ggml_log_callback(
             GGML_LOG_LEVEL_INFO,
-            std::format(
+            format_pooled(
                 "weights: packed into {} buffers ({} MiB total, backend max {} MiB per buffer)\n",
                 device_buffers.size(), device_total >> 20, max_buffer_size >> 20
             ).c_str());
+
+    shared->n_buffers = static_cast<uint32_t>(device_buffers.size());
+    shared->buffers = std::make_unique<ggml_backend_buffer_ptr[]>(shared->n_buffers);
+    std::move(device_buffers.begin(), device_buffers.end(), shared->buffers.get());
 
     auto rand_ini_buffer = std::make_unique<float[]>(hift.nb_harmonics + 1);
     rand_ini_buffer[0] = 0.f;
@@ -1075,17 +1607,23 @@ void cosyvoice_model_3::load(gguf_loader& loader)
     for (uint32_t i = 0; i != shared->params.n_workers; ++i)
         workers[i].config = shared->config;
 
+    bool llm_use_flash_attn = shared->params.llm_use_flash_attn;
     auto [llm_k_type, llm_v_type] = cosyvoice_check_kv_cache_types(worker->ctx0.get(), worker->backend.get(),
-        shared->params.llm_use_flash_attn, cv3_shared->llm.num_attention_heads, cv3_shared->llm.num_key_value_heads,
-        cv3_shared->llm.layers[0].self_attn.q_proj, cv3_shared->llm.layers[0].self_attn.k_proj, cv3_shared->llm.layers[0].self_attn.v_proj,
+        llm_use_flash_attn, cv3_shared->llm.num_attention_heads, cv3_shared->llm.num_key_value_heads,
+        cv3_shared->llm.layers[0].self_attn.q_rows, cv3_shared->llm.layers[0].self_attn.k_rows, cv3_shared->llm.layers[0].self_attn.v_rows,
         shared->params.llm_allow_kv_cache_fallback, reinterpret_cast<kv_cache_type_union&>(shared->params.llm_kv_cache_type));
+    shared->params.llm_use_flash_attn = llm_use_flash_attn;
 
+    bool flow_use_flash_attn = shared->params.flow_use_flash_attn;
     auto [dit_k_type, dit_v_type] = shared->params.dit_kv_fixed_slots != 0 ?
         cosyvoice_check_kv_cache_types(worker->ctx0.get(), worker->backend.get(),
-            shared->params.flow_use_flash_attn, cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.heads, cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.heads,
-            cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.to_q, cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.to_k, cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.to_v,
+            flow_use_flash_attn, cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.heads, cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.heads,
+            cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.q_rows,
+            cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.k_rows,
+            cv3_shared->flow.decoder.estimator.transformer_blocks[0].attn.v_rows,
             shared->params.dit_allow_kv_cache_fallback, reinterpret_cast<kv_cache_type_union&>(shared->params.dit_kv_cache_type))
         : std::tuple<ggml_type, ggml_type>();
+    shared->params.flow_use_flash_attn = flow_use_flash_attn;
 
     for (auto& worker : std::span(workers, shared->params.n_workers))
     {
@@ -1101,8 +1639,8 @@ void cosyvoice_model_3::load(gguf_loader& loader)
             backend,
             worker.llm_kv_buffer,
             static_cast<int>(llm.layers.size()),
-            static_cast<int>(llm.layers[0].self_attn.k_proj.weight->ne[1] / llm.num_key_value_heads),
-            static_cast<int>(llm.layers[0].self_attn.v_proj.weight->ne[1] / llm.num_key_value_heads),
+            static_cast<int>(llm.layers[0].self_attn.k_rows / llm.num_key_value_heads),
+            static_cast<int>(llm.layers[0].self_attn.v_rows / llm.num_key_value_heads),
             llm.num_key_value_heads,
             shared->params.n_max_seq,
             llm_k_type,
@@ -1120,8 +1658,8 @@ void cosyvoice_model_3::load(gguf_loader& loader)
                 backend,
                 worker.dit_kv_buffer,
                 static_cast<int>(dit_blocks.size()),
-                static_cast<int>(dit_blocks[0].attn.to_k.weight->ne[1] / dit_blocks[0].attn.heads),
-                static_cast<int>(dit_blocks[0].attn.to_v.weight->ne[1] / dit_blocks[0].attn.heads),
+                static_cast<int>(dit_blocks[0].attn.k_rows / dit_blocks[0].attn.heads),
+                static_cast<int>(dit_blocks[0].attn.v_rows / dit_blocks[0].attn.heads),
                 dit_blocks[0].attn.heads,
                 shared->params.dit_kv_cache_length,
                 dit_k_type,
@@ -1159,6 +1697,107 @@ void cosyvoice_model_3::load(gguf_loader& loader)
     std::memcpy(shared->architecture.get(), arch.data(), arch.size());
     shared->architecture.get()[arch.size()] = '\0';
     shared->hift_overlap = hift.overlap_length();
+
+    // Optional: pre-reserve the Flow compute buffers for a worst-case mel
+    // length. `COSYVOICE_SCHED_RESERVE` overrides the model parameter when it
+    // parses to a non-negative frame count; `0`/`auto` derives the length from
+    // the context parameters, and anything else is clamped to what the model
+    // can emit.
+    int64_t sched_reserve_frames = -1;
+    const char* sched_env = std::getenv("COSYVOICE_SCHED_RESERVE");
+    int64_t sched_env_value = 0;
+    bool sched_env_valid = false;
+    if (sched_env)
+    {
+        std::string_view value_text(sched_env);
+        while (!value_text.empty() && std::isspace(static_cast<unsigned char>(value_text.front())))
+            value_text.remove_prefix(1);
+        while (!value_text.empty() && std::isspace(static_cast<unsigned char>(value_text.back())))
+            value_text.remove_suffix(1);
+
+        int64_t value = 0;
+        const auto parsed = std::from_chars(value_text.data(), value_text.data() + value_text.size(), value);
+        if (value_text.empty() || parsed.ec != std::errc() || parsed.ptr != value_text.data() + value_text.size() || value < 0)
+        {
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN, format_pooled(
+                "ignoring invalid COSYVOICE_SCHED_RESERVE=\"{}\": expected a non-negative mel frame count.\n",
+                sched_env).c_str());
+        }
+        else
+        {
+            sched_env_valid = true;
+            sched_env_value = value;
+        }
+    }
+
+    const bool dit_kv_configured =
+        shared->params.dit_kv_fixed_slots + shared->params.dit_kv_offloadable_slots != 0;
+    const auto derived_sched_frames =
+        static_cast<int64_t>(shared->params.n_max_seq) * cv3_shared->flow.token_mel_ratio;
+    const auto apply_sched_reserve = [&](int64_t value, const char* source)
+    {
+        sched_reserve_frames = value == 0 ? derived_sched_frames : std::min(value, derived_sched_frames);
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
+            "sched reserve: enabled for {} mel frames ({}).\n",
+            sched_reserve_frames, source).c_str());
+    };
+
+    if (sched_env_valid)
+    {
+        if (dit_kv_configured)
+        {
+            // The KV-cached Flow path keeps the per-chunk graph size bounded already.
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO,
+                "sched reserve: disabled because a DiT KV cache is configured.\n");
+        }
+        else
+        {
+            if (shared->params.sched_reserve_frames != 0)
+                cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO,
+                    "sched reserve: COSYVOICE_SCHED_RESERVE takes precedence over sched_reserve_frames.\n");
+            apply_sched_reserve(sched_env_value,
+                sched_env_value == 0 ? "derived from n_max_seq" : "from COSYVOICE_SCHED_RESERVE");
+        }
+    }
+    else if (shared->params.sched_reserve_frames != 0)
+    {
+        if (dit_kv_configured)
+        {
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO,
+                "sched reserve: disabled because a DiT KV cache is configured.\n");
+        }
+        else if (shared->params.sched_reserve_frames == COSYVOICE_SCHED_RESERVE_AUTO)
+        {
+            apply_sched_reserve(0, "derived from n_max_seq");
+        }
+        else
+        {
+            apply_sched_reserve(shared->params.sched_reserve_frames, "from model params");
+        }
+    }
+    shared->sched_reserve_frames = sched_reserve_frames;
+    if (sched_reserve_frames > 0)
+    {
+        // The reservation works on the current worker pair and every worker
+        // owns its own buffers, so walk the workers through set_worker_no()
+        // and restore the previous selection afterwards.
+        const auto worker_no = get_worker_no();
+        bool reserved = true;
+        for (uint32_t i = 0; i != shared->params.n_workers; ++i)
+        {
+            set_worker_no(i);
+            if (!reserve_token2wav_sched(static_cast<uint32_t>(sched_reserve_frames)))
+            {
+                reserved = false;
+                break;
+            }
+        }
+        set_worker_no(worker_no);
+        if (!reserved)
+            throw std::runtime_error(format_pooled(
+                "sched reserve failed for {} mel frames; lower COSYVOICE_SCHED_RESERVE/--sched-reserve or free memory before loading.\n",
+                sched_reserve_frames).c_str());
+    }
 
     ggml_backend_synchronize(backend);
 }

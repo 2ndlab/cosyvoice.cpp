@@ -1,4 +1,4 @@
-#include "tool_common.h"
+﻿#include "tool_common.h"
 
 #ifdef _WIN32
     #define NOMINMAX
@@ -9,11 +9,18 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cctype>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <format>
+#include <iostream>
+#include <limits>
 #include <memory>
 
 std::string to_lower(std::string value)
@@ -79,6 +86,85 @@ bool parse_uint16_port(const std::string& value, uint16_t* result)
     return true;
 }
 
+bool parse_bool_arg(std::string_view value, bool* result)
+{
+    const auto lowered = to_lower(std::string(value));
+    if (lowered == "1" || lowered == "yes" || lowered == "true" || lowered == "on")
+    {
+        *result = true;
+        return true;
+    }
+    if (lowered == "0" || lowered == "no" || lowered == "false" || lowered == "off")
+    {
+        *result = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_size_arg(std::string_view value, uint64_t* result)
+{
+    if (value.empty())
+        return false;
+
+    uint64_t number = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), number);
+    if (ec != std::errc{})
+        return false;
+
+    if (ptr == value.data() + value.size())
+    {
+        *result = number;
+        return true;
+    }
+
+    const auto suffix = to_lower(std::string(ptr, value.data() + value.size()));
+    uint64_t multiplier = 0;
+    if (suffix == "k" || suffix == "kb" || suffix == "kib")
+        multiplier = 1024ull;
+    else if (suffix == "m" || suffix == "mb" || suffix == "mib")
+        multiplier = 1024ull * 1024ull;
+    else if (suffix == "g" || suffix == "gb" || suffix == "gib")
+        multiplier = 1024ull * 1024ull * 1024ull;
+    else
+        return false;
+
+    if (number > (std::numeric_limits<uint64_t>::max)() / multiplier)
+        return false;
+
+    *result = number * multiplier;
+    return true;
+}
+
+bool parse_sched_reserve_arg(std::string_view value, uint32_t* frames)
+{
+    if (to_lower(std::string(value)) == "auto")
+    {
+        *frames = 0;
+        return true;
+    }
+    return parse_uint32_arg(value, frames);
+}
+
+bool is_sched_reserve_off_arg(std::string_view value)
+{
+    return to_lower(std::string(value)) == "off";
+}
+
+bool is_valid_sched_reserve_env(std::string_view value)
+{
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+        value.remove_prefix(1);
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+        value.remove_suffix(1);
+    if (value.empty())
+        return false;
+
+    int64_t number = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), number);
+    return ec == std::errc{} && ptr == value.data() + value.size() && number >= 0;
+}
+
 std::string get_local_timestamp_ms()
 {
     const auto now = std::chrono::system_clock::now();
@@ -99,11 +185,118 @@ std::string get_local_timestamp_ms()
         static_cast<int>(millis.count()));
 }
 
+bool read_line_utf8(std::string& line)
+{
 #ifdef _WIN32
+    const HANDLE hInput = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD dwMode = 0;
+    if (hInput && hInput != INVALID_HANDLE_VALUE && GetConsoleMode(hInput, &dwMode))
+    {
+        std::wstring wide;
+        WCHAR buffer[256];
+        for (;;)
+        {
+            DWORD read{};
+            if (!ReadConsoleW(hInput, buffer, ARRAYSIZE(buffer), &read, nullptr) || read == 0)
+                return false;
+            wide.append(buffer, read);
+            if (buffer[read - 1] == L'\n' || buffer[read - 1] == L'\r')
+                break;
+        }
+
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        if (bytes <= 0)
+            return false;
+        line.resize(static_cast<size_t>(bytes));
+        if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), line.data(), bytes, nullptr, nullptr) <= 0)
+            return false;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+            line.pop_back();
+        return true;
+    }
+#endif
+    return static_cast<bool>(std::getline(std::cin, line));
+}
+
+#ifdef _WIN32
+static UINT g_previous_output_cp = 0;
+static std::atomic<bool> g_console_restored{false};
+static LPTOP_LEVEL_EXCEPTION_FILTER g_previous_exception_filter = nullptr;
+
+// Restore the output code page exactly once. Deliberately avoids stdio and heap
+// allocation: the abort-signal and unhandled-exception paths may run in a
+// restricted context. The normal exit path flushes in restore_console_on_exit().
+static void restore_console_cp() noexcept
+{
+    if (g_console_restored.exchange(true))
+        return;
+    if (g_previous_output_cp != 0)
+        SetConsoleOutputCP(g_previous_output_cp);
+}
+
+static void restore_console_on_exit()
+{
+    if (g_console_restored.load(std::memory_order_relaxed))
+        return;
+    std::fflush(stdout);
+    std::fflush(stderr);
+    restore_console_cp();
+}
+
+static BOOL WINAPI console_ctrl_restore(DWORD ctrl_type)
+{
+    switch (ctrl_type)
+    {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        restore_console_on_exit();
+        break;
+    default:
+        break;
+    }
+    return FALSE;
+}
+
+// abort() raises SIGABRT after installing a non-default handler (ggml_abort()
+// ends in abort(), and an uncaught exception reaches terminate then abort).
+// signal() resets the handler to SIG_DFL before calling it, and abort() still
+// terminates afterwards, so restoring the code page here is sufficient.
+static void abort_signal_restore(int)
+{
+    restore_console_cp();
+}
+
+// Only invoked for exceptions no frame handled (access violations and other
+// terminal faults), so restoring here does not disturb handled C++ exceptions.
+static LONG WINAPI unhandled_exception_restore(EXCEPTION_POINTERS* info)
+{
+    restore_console_cp();
+    return g_previous_exception_filter ? g_previous_exception_filter(info)
+                                       : EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char**)
 {
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
+    g_previous_output_cp = GetConsoleOutputCP();
+    if (g_previous_output_cp != 0 && g_previous_output_cp != CP_UTF8 &&
+        std::atexit(restore_console_on_exit) == 0)
+    {
+        SetConsoleCtrlHandler(console_ctrl_restore, TRUE);
+        std::signal(SIGABRT, abort_signal_restore);
+        g_previous_exception_filter = SetUnhandledExceptionFilter(unhandled_exception_restore);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+
+    for (const DWORD nStdHandle : { STD_OUTPUT_HANDLE, STD_ERROR_HANDLE })
+    {
+        const HANDLE hConsole = GetStdHandle(nStdHandle);
+        DWORD dwMode = 0;
+        if (hConsole && hConsole != INVALID_HANDLE_VALUE && GetConsoleMode(hConsole, &dwMode))
+            SetConsoleMode(hConsole, dwMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
 
     std::unique_ptr<char[]> block;
     {

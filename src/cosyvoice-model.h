@@ -1,37 +1,61 @@
-#pragma once
+﻿#pragma once
 
 #include "cosyvoice-modules.h"
 #include "cosyvoice-lowlevel.h"
 #include "cosyvoice-interface.h"
 #include "cosyvoice-kv-cache.h"
+#include "cosyvoice-memory.h"
+#include "cosyvoice-stage-timing.h"
+#include "common.h"
 
 #include <ggml-cpp.h>
 
-#include <set>
 #include <mutex>
 #include <condition_variable>
 #include <random>
+#include <set>
 #include <memory>
 #include <shared_mutex>
 
+// Consecutive silent speech tokens that survive the FSQ filter and reach the
+// vocoder. Kept next to the worker fields that use it so the accept path,
+// llm_job_ext loop, and any tool that reasons about the filter agree.
+inline constexpr uint32_t cosyvoice_max_silent_run = 5;
+
 struct cosyvoice_model_shared
 {
-    cosyvoice_model_shared(const cosyvoice_context_params_v4_cpp& params);
+    cosyvoice_model_shared(const cosyvoice_model_params_t& params);
 
     ggml_context_ptr ctx;
 
-    std::vector<ggml_backend_buffer_ptr> buffers;
+    // Keeps the model file mapping alive when weights are used zero-copy from it.
+    file_mmap mmap;
+    // Host memory the weight tensors point into, aligned to the backend: the file mapping,
+    // or the caller-owned buffer of a zero-copy in-memory load. Not owned by the model.
+    const void* host_alias = nullptr;
+    // Number of usable bytes starting at `host_alias` (the caller buffer minus the leading
+    // alignment pad).
+    size_t host_alias_size = 0;
+    // Read-only view over `host_alias`; does not own the memory. Declared after `mmap` so
+    // it is destroyed first.
+    ggml_backend_buffer_ptr host_buffer;
+
+    std::unique_ptr<ggml_backend_buffer_ptr[]> buffers;
     ggml_backend_buffer_ptr cpu_buffer;
 
-    cosyvoice_context_params_v4_cpp params;
+    cosyvoice_model_params_t params;
     ggml_backend_op_capabilities op_caps;
     bool backend_uma;
     int hift_overlap;
+    // COSYVOICE_SCHED_RESERVE: mel frames to pre-reserve for the Flow compute
+    // buffers at load time, or -1 when the feature is disabled.
+    int64_t sched_reserve_frames = -1;
 
     std::mt19937 noise_rng;
     std::shared_mutex noise_mutex;
     std::unique_ptr<float[]> rand_noise;
     uint32_t rand_noise_len;
+    uint32_t n_buffers;
     cosyvoice_generation_config_t config;
     cosyvoice_noise_callback_t noise_callback;
     void* noise_callback_ctx;
@@ -60,12 +84,18 @@ struct cosyvoice_worker_context
 
     std::mt19937 sampler_rng, noise_rng;
 
-    std::vector<int> tokens;
+    // Full LLM generation history: every sampled token, including the excess
+    // silence the vocoder filter drops below. Keeping the raw history on the
+    // worker lets the sampler look-back window and KV-cache replay see exactly
+    // what the model saw, instead of a filtered prefix.
+    vector<int> tokens;
 
-    // Consecutive-silent-token counter for the FSQ silence filtering. It must
+    // Vocoder feed: `tokens` filtered by the FSQ silence rule (at most
+    // `cosyvoice_max_silent_run` consecutive silent tokens). `silent_run` must
     // survive across llm_job_ext() calls that continue the same generation
-    // (streaming chunks), so it lives in the worker instead of the job call.
-    uint32_t silent_token_num{0};
+    // (streaming chunks), so it lives on the worker as well.
+    vector<int> emitted_tokens;
+    uint32_t silent_run{0};
 
     cosyvoice_kv_cache llm_kv_cache;
     cosyvoice_kv_cache dit_kv_cache;
@@ -79,13 +109,23 @@ struct cosyvoice_worker_context
     cosyvoice_builtin_sampler_rng_policy_t builtin_sampler_rng_policy;
 
     uint32_t chunk_size;
-    std::vector<float> flow_cache;
+    vector<float> flow_cache;
     // Streaming re-renders the whole accumulated mel each chunk, matching the
     // reference implementation, and crops away the already-emitted prefix at
     // this sample offset before handing the result to the caller.
     uint32_t wav_offset{0};
-    std::vector<uint32_t> chunk_boundaries;
+    vector<uint32_t> chunk_boundaries;
     uint32_t offset{0};
+
+    // Stage diagnostics (COSYVOICE_STAGE_TIMING): per-round values are reset at
+    // the start of every LLM job and printed after the vocoder; `stage_stream`
+    // accumulates the whole streaming request and `stage_chunk_index` counts
+    // its chunks, reset where the streaming state above is reset.
+    stage_timing_round stage_round;
+    stage_timing_round stage_stream;
+    int64_t stage_round_begin{0};
+    uint32_t stage_chunk_index{0};
+
     std::unique_ptr<char[]> batch_buffer;
     std::unique_ptr<float[]> nucleus_probs;
     // Immutable copy of the top-k candidates of the last computed logits, so
@@ -99,6 +139,10 @@ struct cosyvoice_worker_context
     ggml_backend_buffer_ptr llm_kv_buffer;
     ggml_backend_buffer_ptr dit_kv_buffer;
 
+    // Scheduler evaluation callback registered on this worker's scheduler.
+    cosyvoice_sched_eval_callback_t sched_eval_callback{ nullptr };
+    void* sched_eval_callback_ctx{ nullptr };
+
     std::atomic<bool> stop_flag{false};
     std::atomic<int>  use_count{0};
     std::mutex        cv_mutex;
@@ -107,7 +151,7 @@ struct cosyvoice_worker_context
 
 struct cosyvoice_model : virtual cosyvoice_model_context, virtual cosyvoice_object_ref_counter
 {
-    cosyvoice_model(ggml_backend_t backend, const cosyvoice_context_params_v4_cpp& params);
+    cosyvoice_model(ggml_backend_t backend, const cosyvoice_model_params_t& params);
     ~cosyvoice_model();
 
     virtual void load(gguf_loader& loader) = 0;
@@ -127,6 +171,8 @@ struct cosyvoice_model : virtual cosyvoice_model_context, virtual cosyvoice_obje
     void llm_clear_accepted_tokens();
     uint32_t llm_get_n_accepted_tokens();
     const int* llm_get_accepted_tokens();
+    uint32_t llm_get_n_emitted_tokens();
+    const int* llm_get_emitted_tokens();
 
     ggml_status get_last_status();
     virtual void empty_buffer_cache();
@@ -142,7 +188,7 @@ struct cosyvoice_model : virtual cosyvoice_model_context, virtual cosyvoice_obje
     void get_generation_config(cosyvoice_generation_config_t* config);
     bool set_generation_config(const cosyvoice_generation_config_t* config);
     const char* get_instruction_prefix();
-    void get_context_params(cosyvoice_context_params_t* params);
+    void get_model_params(cosyvoice_model_params_t* params);
     const char* get_architecture();
     bool is_backend_uma();
 
@@ -160,9 +206,19 @@ struct cosyvoice_model : virtual cosyvoice_model_context, virtual cosyvoice_obje
     void set_noise_callback(cosyvoice_noise_callback_t callback, void* callback_ctx);
     void get_noise_callback(cosyvoice_noise_callback_t* callback, void** callback_ctx);
 
+    void set_sched_eval_callback(cosyvoice_sched_eval_callback_t callback, void* callback_ctx);
+
+    // Pipeline Stage Notifications
+    void set_stage_callback(cosyvoice_stage_callback_t callback, void* user_data);
+    bool invoke_stage_callback(cosyvoice_stage_t stage, int32_t value);
+
     cosyvoice_model_shared* shared;
     cosyvoice_worker_context* workers;
     cosyvoice_worker_context* worker;
+
+    // Pipeline stage callback, shared by all workers of the context.
+    cosyvoice_stage_callback_t stage_callback{ nullptr };
+    void* stage_callback_user_data{ nullptr };
 };
 
 struct cosyvoice_model_3_shared
@@ -186,7 +242,7 @@ struct cosyvoice_3_worker_context
 
 struct cosyvoice_model_3 : cosyvoice_model
 {
-    cosyvoice_model_3(ggml_backend_t backend, const cosyvoice_context_params_v4_cpp& params);
+    cosyvoice_model_3(ggml_backend_t backend, const cosyvoice_model_params_t& params);
     ~cosyvoice_model_3();
 
     void load(gguf_loader& loader);
@@ -197,6 +253,9 @@ struct cosyvoice_model_3 : cosyvoice_model
     void llm_prepare_probs(bool allow_stop_tokens);
     bool llm_prefill(ggml_type type, const void* data, uint32_t seq_len);
     bool llm_prefill_logits(ggml_type type, const void* data, uint32_t seq_len);
+
+    // Sequence Replay
+    bool llm_full_forward(ggml_type type, const void* data, uint32_t n_tokens, float* logits, uint64_t logits_capacity, uint32_t* n_vocab);
 
     bool llm_is_stop_token(int token_id);
 
@@ -211,8 +270,12 @@ struct cosyvoice_model_3 : cosyvoice_model
 
     bool llm_job(const int* text, uint32_t text_len, cosyvoice_prompt_t prompt);
     bool llm_job_ext(const int* text, uint32_t text_len, cosyvoice_prompt_t prompt, uint32_t max_new_tokens, bool* final);
+    void llm_accept_token(int token) override;
     bool token2wav(const int* token_ids, uint32_t n_tokens, float speed, cosyvoice_prompt_t prompt, cosyvoice_generated_speech_ptr result);
     bool token2wav_ext(const int* token_ids, uint32_t n_tokens, float speed, cosyvoice_prompt_t prompt, bool streaming, bool finalize, cosyvoice_generated_speech_ptr result);
+
+    bool reserve_token2wav_sched(uint32_t frames);
+    void empty_buffer_cache() override;
 
     void get_memory_usage(cosyvoice_memory_usage_t* usage);
     void get_total_memory_usage(cosyvoice_memory_usage_t* usage);

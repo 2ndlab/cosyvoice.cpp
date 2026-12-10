@@ -6,6 +6,8 @@
 
 流式输出通过 CLI/server 的 `--stream` 标志启用；分块粒度由 `--chunk-tokens` 控制。
 
+当 `--chunk-tokens` 很小时，HiFT 声码器需要至少一个完整 overlap 窗口的 mel 帧才能输出音频；不足一个窗口的分块会留在流式缓存中，与下一块一起渲染，因此首个回调可能稍晚到达，但输出保持连续。
+
 ## DiT KV 缓存
 
 每个块都要跑完 DiT 的扩散步（默认 10 步）——若无缓存，每个新块的每一步都会对此前已产出的整个音频序列重算注意力。**DiT KV 缓存**按扩散步保存已产出位置的注意力 key/value（每个扩散步一个缓存槽位），新块只计算自己新增的位置：每个位置在每个步上只计算一次，之后的所有块直接复用。
@@ -34,14 +36,14 @@ KV 缓存占用较大，因此默认 0 个槽位（全部 10 步全量重算）�
 
 DiT KV 缓存参数通过 CLI/server 的 `--dit-kv-*` 参数配置（context 参数——CLI 侧作用于交互/流式模式）：
 
-- `--dit-kv-cache-type`：缓存存储格式——`f32`/`f16`/`q8_0`/`q5_1`/`q5_0`/`q4_1`/`q4_0`，或 K/V 独立指定的非对称格式（`k=<type>,v=<type>[,fallback=<type>]`，与 `--llm-kv-cache-type` 同风格）。
+- `--dit-kv-cache-type`：缓存存储格式——`f32`/`f16`/`bf16`/`f8_e4m3`/`q8_0`/`q5_1`/`q5_0`/`q4_1`/`q4_0`，或 K/V 独立指定的非对称格式（`k=<type>,v=<type>[,fallback=<type>]`，与 `--llm-kv-cache-type` 同风格）。
 - `--dit-kv-fixed-slots`：常驻设备内存的槽位数。默认：`0`。
 - `--dit-kv-offloadable-slots`：可卸载到 CPU 的槽位数。默认：`0`。
 - `--dit-kv-actual-fixed-slots`：支撑固定槽位的物理设备槽位数（相邻步共享一份）。`0` = 不共享。默认：`0`。
 - `--dit-kv-actual-offloadable-slots`：支撑可卸载槽位的物理 CPU 缓冲区数（相邻步共享一个）。`0` = 不共享。默认：`0`。
 - `--dit-kv-cache-length`：缓存保留的最大序列位置数。默认：`0` = 最大 LLM 长度 × 10。
 
-扩散步数来自模型的 `decoder.diffusion_steps` GGUF 元数据（缺失时默认为 10）。可在加载时通过 `cosyvoice_context_params_v4_t::diffusion_steps` 覆盖——CLI/Server 对应 `--diffusion-steps`（传 `<= 0` 表示沿用元数据值）；任何取值都会被裁剪到运行时上限 50。实际生效值可用 `cosyvoice_get_diffusion_steps()` 查询。
+扩散步数来自模型的 `decoder.diffusion_steps` GGUF 元数据（缺失时默认为 10）。可在加载时通过 `cosyvoice_model_params_t::diffusion_steps` 覆盖——CLI/Server 对应 `--diffusion-steps`（传 `<= 0` 表示沿用元数据值）；任何取值都会被裁剪到运行时上限 50。实际生效值可用 `cosyvoice_get_diffusion_steps()` 查询。
 
 建议的起点（共 10 个扩散步）：
 
@@ -61,4 +63,4 @@ DiT KV 缓存参数通过 CLI/server 的 `--dit-kv-*` 参数配置（context 参
 - `balanced`：与 `shared` 类似，但在 LLM 推理完成后将下次可复用的 LLM KV 缓存卸载到 CPU。
 - `dedicated`：完全独立分配。LLM KV 缓存驻留设备可快速复用——流式推理建议使用此模式。
 
-Buffer 策略是 context 参数，可通过 `cosyvoice_context_params_v4_t` 配置（CLI/server 对应 `--inference-buffer-policy`，WebUI 亦可设置）。
+Buffer 策略是 context 参数，可通过 `cosyvoice_model_params_t` 配置（CLI/server 对应 `--inference-buffer-policy`，WebUI 亦可设置）。

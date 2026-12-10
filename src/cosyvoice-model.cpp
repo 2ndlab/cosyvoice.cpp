@@ -1,5 +1,5 @@
+﻿#include "cosyvoice-internal.h"
 #include "cosyvoice-model.h"
-#include "common.h"
 
 #include <cstring>
 #include <span>
@@ -41,27 +41,8 @@ static float* cosyvoice_default_noise_callback(
     return nullptr;
 }
 
-void cosyvoice_init_default_context_params(cosyvoice_context_params_t* params)
-{
-    params->flow_use_flash_attn = true;
-    params->llm_use_flash_attn = true;
-
-    params->llm_kv_cache_type = COSYVOICE_KV_CACHE_TYPE_Q8_0;
-    params->llm_allow_kv_cache_fallback = true;
-    params->inference_buffer_policy = COSYVOICE_INFERENCE_BUFFER_POLICY_DEDICATED;
-
-    params->n_batch = 256;
-    params->n_max_seq = COSYVOICE_DEFAULT_LLM_MAX_SEQ_LEN;
-
-    params->seed = cosyvoice_generate_random_seed();
-    params->builtin_sampler_rng_policy = COSYVOICE_BUILTIN_SAMPLER_RNG_POLICY_RESET_PER_SESSION;
-
-    params->sampler = nullptr;
-    params->sampler_ctx = nullptr;
-}
-
-cosyvoice_model_shared::cosyvoice_model_shared(const cosyvoice_context_params_v4_cpp& params)
-    : params(params), ctx(nullptr), backend_uma(false), rand_noise_len(0), noise_callback(nullptr), noise_callback_ctx(nullptr) {}
+cosyvoice_model_shared::cosyvoice_model_shared(const cosyvoice_model_params_t& params)
+    : params(params), ctx(nullptr), backend_uma(false), rand_noise_len(0), n_buffers(0), noise_callback(nullptr), noise_callback_ctx(nullptr) {}
 
 cosyvoice_worker_context::cosyvoice_worker_context(ggml_backend_t backend)
     : backend(backend), cpu_backend(backend),
@@ -69,7 +50,7 @@ cosyvoice_worker_context::cosyvoice_worker_context(ggml_backend_t backend)
     gf(nullptr), llm_input(nullptr), llm_probs(nullptr), position_ids(nullptr), causal_mask(nullptr), llm_kv_cache(), dit_kv_cache(),
     status(GGML_STATUS_SUCCESS), prompt_crc32(0), sampler_seed(0), sampler(nullptr), sampler_ctx(nullptr), builtin_sampler_rng_policy(COSYVOICE_BUILTIN_SAMPLER_RNG_POLICY_RESET_PER_SESSION), nucleus_probs_capacity(0), nucleus_probs_len(0), raw_probs_masked(false) {}
 
-cosyvoice_model::cosyvoice_model(ggml_backend_t backend, const cosyvoice_context_params_v4_cpp& params)
+cosyvoice_model::cosyvoice_model(ggml_backend_t backend, const cosyvoice_model_params_t& params)
     : shared(new cosyvoice_model_shared(params)), workers(reinterpret_cast<cosyvoice_worker_context*>(malloc(sizeof(cosyvoice_worker_context) * params.n_workers)))
 {
     auto dev = ggml_backend_get_device(backend);
@@ -244,6 +225,16 @@ cosyvoice_model::~cosyvoice_model()
     }
 }
 
+static void stage_timing_sched_realloc(ggml_backend_sched_t sched, ggml_cgraph*, bool backend_ids_changed, bool graph_size_changed, void* user_data)
+{
+    auto worker = static_cast<cosyvoice_worker_context*>(user_data);
+    ++worker->stage_round.sched_rereserves;
+    stage_timing_log(format_pooled(
+        "stage timing: sched re-reserved (backend_ids_changed={}, graph_size_changed={}, buffers={:.1f} MiB)\n",
+        backend_ids_changed, graph_size_changed,
+        ggml_backend_sched_get_buffer_size(sched, worker->backend.get()) / 1048576.0).c_str());
+}
+
 void cosyvoice_model::empty_buffer_cache()
 {
     ggml_backend_t backends[] = { worker->backend.get(), worker->cpu_backend.get() };
@@ -255,6 +246,14 @@ void cosyvoice_model::empty_buffer_cache()
         true,
         true
     ));
+    if (stage_timing_enabled())
+        ggml_backend_sched_set_realloc_callback(worker->sched.get(), stage_timing_sched_realloc, worker);
+
+    // The fresh scheduler drops the eval callback, so re-apply the worker's stored one.
+    if (worker->sched_eval_callback)
+        ggml_backend_sched_set_eval_callback(worker->sched.get(),
+            reinterpret_cast<ggml_backend_sched_eval_callback>(worker->sched_eval_callback),
+            worker->sched_eval_callback_ctx);
 
     {
         std::unique_lock lock(shared->noise_mutex);
@@ -263,17 +262,21 @@ void cosyvoice_model::empty_buffer_cache()
     }
 
     worker->llm_kv_cache.clear_offloaded_cache();
+    worker->dit_kv_cache.clear_offloaded_cache();
     worker->prompt_crc32 = 0;
 }
 
 void cosyvoice_model_3::get_memory_usage(cosyvoice_memory_usage_t* usage)
 {
     usage->parameters = 0;
-    for (auto& buffer : shared->buffers)
+    for (auto& buffer : std::span(shared->buffers.get(), shared->n_buffers))
         usage->parameters += ggml_backend_buffer_get_size(buffer.get());
+    if (shared->host_buffer)
+        usage->parameters += ggml_backend_buffer_get_size(shared->host_buffer.get());
     usage->buffers = ggml_backend_sched_get_buffer_size(worker->sched.get(), worker->backend.get());
     usage->cpu_buffers = ggml_backend_sched_get_buffer_size(worker->sched.get(), worker->cpu_backend.get());
-    usage->offloaded_kv_cache = worker->llm_kv_cache.get_offloaded_cache_size();
+    usage->offloaded_kv_cache = worker->llm_kv_cache.get_offloaded_cache_size()
+        + worker->dit_kv_cache.get_offloaded_cache_size();
     usage->random_noise = sizeof(float) * shared->rand_noise_len;
     usage->kv_cache = worker->llm_kv_buffer.get() ? ggml_backend_buffer_get_size(worker->llm_kv_buffer.get()) : 0;
     usage->token2wav = cv3_worker->token2wav_buffer.get() ? ggml_backend_buffer_get_size(cv3_worker->token2wav_buffer.get()) : 0;
@@ -315,7 +318,7 @@ void cosyvoice_model_3::reset_shared_buffer(ggml_backend_buffer* new_buffer)
 cosyvoice_3_worker_context::cosyvoice_3_worker_context() :
     ctx1(ggml_init(ggml_init_params{ .mem_size = ggml_tensor_overhead() * 4, .no_alloc = true })) {}
 
-cosyvoice_model_3::cosyvoice_model_3(ggml_backend_t backend, const cosyvoice_context_params_v4_cpp& params)
+cosyvoice_model_3::cosyvoice_model_3(ggml_backend_t backend, const cosyvoice_model_params_t& params)
     : cosyvoice_model(backend, params), cv3_shared(new cosyvoice_model_3_shared), cv3_workers(new cosyvoice_3_worker_context[params.n_workers]())
 {
     cv3_worker = cv3_workers;
@@ -413,11 +416,14 @@ const char* cosyvoice_model::get_instruction_prefix()
     return shared->instruction_prefix.get();
 }
 
-void cosyvoice_model::get_context_params(cosyvoice_context_params_t* params)
+void cosyvoice_model::get_model_params(cosyvoice_model_params_t* params)
 {
     *params = shared->params;
     params->seed = worker->sampler_seed;
     params->builtin_sampler_rng_policy = worker->builtin_sampler_rng_policy;
+    params->sched_reserve_frames = shared->sched_reserve_frames > 0
+        ? static_cast<uint32_t>(shared->sched_reserve_frames)
+        : 0;
     get_sampler(&params->sampler, &params->sampler_ctx);
 }
 
@@ -491,6 +497,27 @@ void cosyvoice_model::get_noise_callback(cosyvoice_noise_callback_t* callback, v
     }
 }
 
+void cosyvoice_model::set_sched_eval_callback(cosyvoice_sched_eval_callback_t callback, void* callback_ctx)
+{
+    worker->sched_eval_callback = callback;
+    worker->sched_eval_callback_ctx = callback ? callback_ctx : nullptr;
+    ggml_backend_sched_set_eval_callback(worker->sched.get(),
+        reinterpret_cast<ggml_backend_sched_eval_callback>(worker->sched_eval_callback),
+        worker->sched_eval_callback_ctx);
+}
+
+void cosyvoice_model::set_stage_callback(cosyvoice_stage_callback_t callback, void* user_data)
+{
+    stage_callback = callback;
+    stage_callback_user_data = callback ? user_data : nullptr;
+}
+
+bool cosyvoice_model::invoke_stage_callback(cosyvoice_stage_t stage, int32_t value)
+{
+    if (!stage_callback)
+        return true;
+    return stage_callback(stage, value, get_worker_no(), stage_callback_user_data);
+}
 
 int cosyvoice_model::llm_sample_token()
 {
@@ -509,12 +536,17 @@ int cosyvoice_model::llm_sample_token()
 
 void cosyvoice_model::llm_accept_token(int token)
 {
+    // Base class has no silence set, so every accepted token is fed straight
+    // to the vocoder. Model-specific subclasses override to apply filtering.
     worker->tokens.push_back(token);
+    worker->emitted_tokens.push_back(token);
 }
 
 void cosyvoice_model::llm_clear_accepted_tokens()
 {
     worker->tokens.clear();
+    worker->emitted_tokens.clear();
+    worker->silent_run = 0;
 }
 
 uint32_t cosyvoice_model::llm_get_n_accepted_tokens()
@@ -525,6 +557,16 @@ uint32_t cosyvoice_model::llm_get_n_accepted_tokens()
 const int* cosyvoice_model::llm_get_accepted_tokens()
 {
     return worker->tokens.data();
+}
+
+uint32_t cosyvoice_model::llm_get_n_emitted_tokens()
+{
+    return static_cast<uint32_t>(worker->emitted_tokens.size());
+}
+
+const int* cosyvoice_model::llm_get_emitted_tokens()
+{
+    return worker->emitted_tokens.data();
 }
 
 ggml_status cosyvoice_model::get_last_status()
@@ -596,7 +638,11 @@ void cosyvoice_model::llm_offload_kv_cache()
     auto sched = worker->sched.get();
     auto& kv_cache = worker->llm_kv_cache;
     ggml_backend_sched_reset(sched);
-    kv_cache.offload_cache(worker->backend.get(), sched, kv_cache.cur_len);
+    if (!kv_cache.offload_cache(worker->backend.get(), sched, kv_cache.cur_len))
+    {
+        worker->status = GGML_STATUS_FAILED;
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_ERROR, "failed to offload the LLM KV cache.\n");
+    }
 }
 
 void cosyvoice_model::llm_load_kv_cache()
@@ -604,5 +650,9 @@ void cosyvoice_model::llm_load_kv_cache()
     auto sched = worker->sched.get();
     auto& kv_cache = worker->llm_kv_cache;
     ggml_backend_sched_reset(sched);
-    kv_cache.load_cache(worker->backend.get(), sched);
+    if (!kv_cache.load_cache(worker->backend.get(), sched))
+    {
+        worker->status = GGML_STATUS_FAILED;
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_ERROR, "failed to load the LLM KV cache.\n");
+    }
 }

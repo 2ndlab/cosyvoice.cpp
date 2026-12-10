@@ -20,6 +20,7 @@
 - 命令行合成工具（`cosyvoice-cli`）
 - OpenAI Speech 兼容 API 服务，含嵌入式 WebUI（`cosyvoice-server`）
 - GGUF 量化工具（`quantize`）
+- IQ 量化用的重要性矩阵采集工具（`cosyvoice-imatrix`）
 
 ## 目录
 - [功能特性](#功能特性)
@@ -48,8 +49,11 @@
 | **流式 TTS** | 实时语音生成，通过回调逐段交付音频——在完整语句尚未合成完毕前即可开始播放 |
 | **DiT KV 缓存** | 流式分块合成时，按扩散步缓存已产出位置的注意力 KV，新块只计算新增位置——可配置固定（设备内存）、可卸载（CPU）、不缓存三种槽位类型 |
 | **Flash Attention** | LLM 与 Flow 模块均支持 flash attention（`--llm-flash-attn`、`--flow-flash-attn`），后端支持时可降低显存并加速推理 |
+| **内存池** | 预分配进程级 C++ 容器内存池（`--memory-pool`、`COSYVOICE_MEMORY_POOL_BYTES`），降低高负载下的分配器开销 |
+| **权重融合** | 加载时融合兼容的 LLM 注意力/MLP 与 DiT 注意力权重（`--llm-weight-fusion`、`--dit-weight-fusion`），减少矩阵乘法次数 |
+| **调度器预留** | 加载时预先预留 Flow 调度器与中间缓冲（`--sched-reserve`、`COSYVOICE_SCHED_RESERVE`），避免长流式请求在生成过程中重新分配；预留不足时在加载期直接失败 |
 | **分块 Token 控制** | 通过 `--chunk-tokens` 调节流式推理的延迟与开销平衡——较小分块降低首块延迟，较大分块降低 RTF |
-| **KV Cache 量化** | 通过 `--llm-kv-cache-type` 降低 LLM 内存占用（f32 / f16 / q8_0 / q5_1 / q4_0 / ...）。支持非对称量化，K 和 V 可独立指定类型（如 `k=q8_0,v=q4_0`）。 |
+| **KV Cache 量化** | 通过 `--llm-kv-cache-type` 降低 LLM 内存占用（f32 / f16 / bf16 / f8_e4m3 / q8_0 / ...）。支持非对称量化，K 和 V 可独立指定类型（如 `k=q8_0,v=q4_0`）。 |
 | **Prompt Speech 复用** | 一次编码参考音色，后续合成直接复用，无需再跑 ONNX |
 | **音频后端可切换** | 可选 MINIAUDIO（默认）或 FFMPEG，支持 WAV、MP3、AAC、FLAC、OPUS、M4A |
 | **UMA 检测** | 检测统一内存架构并报告结果（如 `uma: yes/no`）供参考；不会改变 buffer policy |
@@ -134,7 +138,7 @@ quantize -f model.gguf -o model-q4k.gguf -t Q4_K
 flowchart TD
     subgraph E2E ["端到端（前端 + TTS）"]
         A["参考音频<br/>+ 转录文本"] --> B["前端 (ONNX)<br/>SpeechTokenizer + Campplus"]
-        B --> C["prompt_speech<br/>（音色嵌入）"]
+        B --> C["prompt_speech<br/>（编码后的提示语音特征）"]
         C --> D["TTS<br/>(LLM + Flow + HiFT)"]
         E["目标文本"] --> D
         D --> F["输出音频"]
@@ -147,7 +151,7 @@ flowchart TD
     end
 ```
 
-- **路径 1（端到端）**：前端从参考音频 + 转录文本提取 `prompt_speech`，然后 TTS 与目标文本合成语音。
+- **路径 1（端到端）**：前端将参考音频编码为 `prompt_speech`（语音 token、音色嵌入、mel 特征），并附带转录文本；然后 TTS 与目标文本合成语音。
   - `zero-shot` 模式需要 `--prompt-text`；`instruct` / `cross-lingual` 模式忽略它。
 - **路径 2（复用）**：通过 `--frontend-only` / `--prompt-speech-output` 运行一次前端，后续合成跳过 ONNX 模型。适合批量/重复合成。
 

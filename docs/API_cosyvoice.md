@@ -1,7 +1,16 @@
-# cosyvoice.h API Reference
+﻿# cosyvoice.h API Reference
 
-This page documents all public symbols declared in `include/cosyvoice.h`.
+This page documents the primary public symbols declared in `include/cosyvoice.h`. Legacy context/load symbols moved to `cosyvoice-legacy.h` remain in the legacy sections below for migration reference.
 The runtime supports concurrent inference through multiple worker slots; context duplication lets separate threads bind to different workers while sharing loaded model resources.
+
+## Deprecated / Legacy API
+
+The following symbols are deprecated. They remain exported for source compatibility but are declared in legacy headers:
+
+- `cosyvoice-legacy.h`: `cosyvoice_context_params_t`, `cosyvoice_context_params_v2_t`, `cosyvoice_context_params_v3_t`, `cosyvoice_context_params_v4_t`, the C++ `..._v2_cpp` / `..._v3_cpp` / `..._v4_cpp` variants, `cosyvoice_llm_kv_cache_type_t`, `COSYVOICE_LLM_KV_CACHE_TYPE_*`, `cosyvoice_init_default_context_params`, `cosyvoice_load_from_file`, `cosyvoice_load_from_file_with_params` v1-v4, `cosyvoice_get_context_params`, `cosyvoice_init_backend`, and `cosyvoice_init_backend_from_path`.
+- `cosyvoice-lowlevel-legacy.h`: `COSYVOICE_CONTEXT_PARAMS_*_VERSION`, `cosyvoice_load_from_file_ext`, and `cosyvoice_load_ext`.
+
+New code should use `cosyvoice_model_params_t`, `cosyvoice_init_default_model_params`, `cosyvoice_load_model`, `cosyvoice_load_model_with_params`, `cosyvoice_load_model_ext`, `cosyvoice_load_model_from_memory`, `cosyvoice_get_model_params`, and `cosyvoice_init_runtime`.
 
 ## COSYVOICE_API
 
@@ -29,6 +38,113 @@ Controls symbol import/export visibility for the C API. Define `COSYVOICE_STATIC
 
 On Windows, the macro expands to `__declspec(dllimport)` by default. On non-Windows targets, default symbol visibility is used.
 
+## COSYVOICE_VERSION / COSYVOICE_TARGET_VERSION
+
+### Syntax
+
+```c
+#define COSYVOICE_VERSION_MAJOR 0
+#define COSYVOICE_VERSION_MINOR 3
+#define COSYVOICE_VERSION_PATCH 0
+
+#define COSYVOICE_VERSION_ENCODE(major, minor, patch) \
+    (((major) << 16) | ((minor) << 8) | (patch))
+#define COSYVOICE_VERSION \
+    COSYVOICE_VERSION_ENCODE(COSYVOICE_VERSION_MAJOR, COSYVOICE_VERSION_MINOR, COSYVOICE_VERSION_PATCH)
+
+#ifndef COSYVOICE_TARGET_VERSION
+#define COSYVOICE_TARGET_VERSION COSYVOICE_VERSION
+#endif
+```
+
+### Description
+
+Version macros for `cosyvoice.h`. `COSYVOICE_VERSION` packs major/minor/patch as `major << 16 | minor << 8 | patch`, so it can be used directly in `#if` expressions. `COSYVOICE_TARGET_VERSION` defaults to the current version and may be defined before including the header to select an older struct layout; a value newer than the header is a compile error.
+
+## cosyvoice_get_version
+
+### Syntax
+
+```c
+COSYVOICE_API uint32_t cosyvoice_get_version(void);
+```
+
+### Description
+
+Returns the packed library version (`COSYVOICE_VERSION`).
+
+## cosyvoice_get_version_string
+
+### Syntax
+
+```c
+COSYVOICE_API const char* cosyvoice_get_version_string(void);
+```
+
+### Description
+
+Returns the library version string, for example `"0.3.0"`. The pointer is stable for the lifetime of the process.
+
+## cosyvoice_get_target_version
+
+### Syntax
+
+```c
+COSYVOICE_API uint32_t cosyvoice_get_target_version(void);
+```
+
+### Description
+
+Returns the packed `COSYVOICE_TARGET_VERSION` used to build the library. Compare it with the caller's `COSYVOICE_TARGET_VERSION` before calling `cosyvoice_init_runtime()` with a caller-compiled `cosyvoice_runtime_params_t`.
+
+## cosyvoice_get_build_commit
+
+### Syntax
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_commit(void);
+```
+
+### Description
+
+Returns the short git commit hash of the source tree the library was built from, captured when CMake last configured the build. A `-dirty` suffix means tracked files had uncommitted modifications at that time. Returns `"unknown"` when git information was unavailable. The pointer is stable for the lifetime of the process.
+
+## cosyvoice_get_build_platform
+
+### Syntax
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_platform(void);
+```
+
+### Description
+
+Returns the target platform the library was built for, for example `"Windows AMD64"` or `"Linux x86_64"`. The pointer is stable for the lifetime of the process.
+
+## cosyvoice_get_build_compiler
+
+### Syntax
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_compiler(void);
+```
+
+### Description
+
+Returns the compiler used to build the library, for example `"MSVC 19.44.35207.1"` or `"GNU 14.2.0"`. The pointer is stable for the lifetime of the process.
+
+## cosyvoice_get_build_config
+
+### Syntax
+
+```c
+COSYVOICE_API const char* cosyvoice_get_build_config(void);
+```
+
+### Description
+
+Returns the build configuration the library was compiled with, for example `"Debug"` or `"Release"`. Returns `"unknown"` when the build system does not define one. The pointer is stable for the lifetime of the process.
+
 ## cosyvoice_kv_cache_type_t
 
 ### Syntax
@@ -43,25 +159,15 @@ typedef enum cosyvoice_kv_cache_type
     COSYVOICE_KV_CACHE_TYPE_Q5_0,
     COSYVOICE_KV_CACHE_TYPE_Q4_1,
     COSYVOICE_KV_CACHE_TYPE_Q4_0,
+    COSYVOICE_KV_CACHE_TYPE_BF16,
+    COSYVOICE_KV_CACHE_TYPE_F8_E4M3,
     COSYVOICE_KV_CACHE_TYPE_COUNT
-} cosyvoice_kv_cache_type_t, cosyvoice_llm_kv_cache_type_t;
+} cosyvoice_kv_cache_type_t;
 ```
 
-#### Backward Compatibility Aliases
+#### Legacy Aliases
 
-The old `cosyvoice_llm_kv_cache_type_t` and `COSYVOICE_LLM_KV_CACHE_TYPE_*` constants
-are provided as backward-compatibility aliases:
-
-```c
-#define COSYVOICE_LLM_KV_CACHE_TYPE_F32   COSYVOICE_KV_CACHE_TYPE_F32
-#define COSYVOICE_LLM_KV_CACHE_TYPE_F16   COSYVOICE_KV_CACHE_TYPE_F16
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q8_0  COSYVOICE_KV_CACHE_TYPE_Q8_0
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q5_1  COSYVOICE_KV_CACHE_TYPE_Q5_1
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q5_0  COSYVOICE_KV_CACHE_TYPE_Q5_0
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q4_1  COSYVOICE_KV_CACHE_TYPE_Q4_1
-#define COSYVOICE_LLM_KV_CACHE_TYPE_Q4_0  COSYVOICE_KV_CACHE_TYPE_Q4_0
-#define COSYVOICE_LLM_KV_CACHE_TYPE_COUNT COSYVOICE_KV_CACHE_TYPE_COUNT
-```
+The old `cosyvoice_llm_kv_cache_type_t` typedef and `COSYVOICE_LLM_KV_CACHE_TYPE_*` constants are declared in `cosyvoice-legacy.h`.
 
 ### Description
 
@@ -76,6 +182,8 @@ Specifies supported KV-cache storage formats. Used by both the LLM and DiT modul
 - `COSYVOICE_KV_CACHE_TYPE_Q5_0`: GGML `Q5_0` quantized cache.
 - `COSYVOICE_KV_CACHE_TYPE_Q4_1`: GGML `Q4_1` quantized cache.
 - `COSYVOICE_KV_CACHE_TYPE_Q4_0`: GGML `Q4_0` quantized cache.
+- `COSYVOICE_KV_CACHE_TYPE_BF16`: 16-bit bfloat floating-point cache.
+- `COSYVOICE_KV_CACHE_TYPE_F8_E4M3`: 8-bit floating-point cache (E4M3).
 - `COSYVOICE_KV_CACHE_TYPE_COUNT`: Sentinel value, not a runtime mode.
 
 ### Separate K/V Cache Macros
@@ -297,7 +405,7 @@ typedef struct cosyvoice_prompt_speech* cosyvoice_prompt_speech_t;
 
 ### Description
 
-Opaque handle to prompt-speech features loaded or extracted for inference.
+Opaque handle to encoded prompt-speech features: speech tokens, speaker embedding, mel features, and the optional transcript. The object does not contain the raw audio waveform.
 
 ## cosyvoice_prompt_t
 
@@ -351,8 +459,8 @@ Callback used to override token selection from LLM logits.
 - `probs`: Full probability distribution buffer.
 - `size`: Number of entries in `probs`.
 - `sampling_params`: Active sampling configuration.
-- `accepted_tokens`: Tokens already accepted in current sequence.
-- `n_accepted_tokens`: Number of accepted tokens.
+- `accepted_tokens`: Full LLM history sampled so far, including any silent tokens the vocoder filter drops before `token2wav`.
+- `n_accepted_tokens`: Length of that history.
 - `sampler_ctx`: User context pointer registered with sampler.
 
 ### Returns
@@ -360,6 +468,8 @@ Callback used to override token selection from LLM logits.
 Selected token id.
 
 ## cosyvoice_context_params_t
+
+> **Deprecated:** Legacy context parameter block declared in `cosyvoice-legacy.h`, including the v2-v4 and C++ variants. Use `cosyvoice_model_params_t` for new code.
 
 ### Syntax
 
@@ -400,6 +510,8 @@ typedef struct cosyvoice_context_params
 
 ### Description
 
+Legacy context creation options declared in `cosyvoice-legacy.h`. Use `cosyvoice_model_params_t` for new code.
+
 Groups context creation options that affect backend behavior, memory planning, and sampler setup.
 
 ### Fields
@@ -420,7 +532,79 @@ Groups context creation options that affect backend behavior, memory planning, a
 - `sampler_ext`: Worker-aware custom sampler occupying the same storage as `sampler`. The runtime always invokes the callback through the extended signature (a trailing `worker_no` argument); a plain `cosyvoice_sampler_t` in this slot simply ignores the extra argument.
 - `sampler_ctx`: User pointer passed to `sampler`.
 
+## cosyvoice_runtime_params_t
+
+### Syntax
+
+```c
+#define COSYVOICE_BACKEND_PATH_SKIP ((const char*)(UINTPTR_MAX))
+
+typedef struct cosyvoice_runtime_params
+{
+    uint64_t memory_pool_bytes;
+    const char* backend_path;
+} cosyvoice_runtime_params_t;
+```
+
+### Description
+
+Process-wide runtime options passed to `cosyvoice_init_runtime()`. The call also initializes backend resources.
+
+### Fields
+
+- `memory_pool_bytes`: Size in bytes of the preallocated internal memory pool. `0` reads `COSYVOICE_MEMORY_POOL_BYTES`; when that variable is unset or invalid, the pool is disabled.
+- `backend_path`: Directory used to load backend resources. `NULL` uses the default search path and loads backend shared libraries. `COSYVOICE_BACKEND_PATH_SKIP` skips `ggml_backend_load_all_from_path()` and uses only backends already linked into the process. Only used during `cosyvoice_init_runtime()`; the caller may free the string afterwards.
+
+### Remarks
+
+The pool serves the library's internal per-request scratch containers (tokenizer scratch and outputs, text chunking, text normalization, and TTS/worker working buffers). Loaded model, vocabulary, prompt, and other persistent state use the system allocator. Requests up to 32 KiB are pooled; larger or over-aligned requests use the system allocator directly. The value is not a hard memory cap: when the preallocated arena is exhausted the pool continues from the system heap.
+
+New fields are appended at the end of this struct and guarded by `COSYVOICE_TARGET_VERSION`, so callers can select the struct layout of a particular release. Callers pass `sizeof` their own struct to `cosyvoice_init_runtime()`; the size identifies the struct version the caller was built against, and fields not present in that size keep their defaults. The current build accepts exactly `sizeof(cosyvoice_runtime_params_t)`; future builds will continue to accept older struct sizes they still support.
+
+Setting `backend_path` to `COSYVOICE_BACKEND_PATH_SKIP` bypasses backend library loading without needing a separate struct version. It is an invalid pointer value that is compared, never dereferenced, and never passed to GGML.
+
+## cosyvoice_init_runtime
+
+### Syntax
+
+```c
+COSYVOICE_API bool cosyvoice_init_runtime(const cosyvoice_runtime_params_t* params, size_t params_size);
+```
+
+### Description
+
+Initializes process-wide runtime options and backend resources.
+
+### Parameters
+
+- `params`: Runtime options. When `NULL`, `COSYVOICE_MEMORY_POOL_BYTES` is used for the pool, `backend_path` behaves as `NULL`, and `params_size` is ignored. Setting `backend_path` to `COSYVOICE_BACKEND_PATH_SKIP` skips backend shared-library loading.
+- `params_size`: Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_runtime_params_t)`. The current build accepts that size; any other value is rejected with a warning.
+
+### Return value
+
+`true` on success; `false` when the configuration is invalid, the runtime was already initialized, the loaded GGML major version differs from the build-time `GGML_VERSION`, or the pool cannot be enabled after pooled containers have already allocated memory.
+
+### Remarks
+
+Call before loading models or tokenizers. The runtime can be initialized only once per process. A valid `COSYVOICE_MEMORY_POOL_BYTES` is applied when the library is loaded and takes precedence over `memory_pool_bytes`; an explicit call still initializes backend resources. When the variable is unset or invalid and `memory_pool_bytes` is `0`, the pool is disabled. Enabling the pool after pooled containers have allocated is rejected with a warning and leaves the system allocator active.
+
+`cosyvoice_init_backend()` and `cosyvoice_init_backend_from_path()` are legacy aliases for `cosyvoice_init_runtime()`; the former skips backend shared-library loading, the latter loads libraries from its path. Both apply the memory pool environment and consume the one-time runtime initialization.
+
+An unrecognized `params_size` or an incompatible GGML major version is a caller error: it is rejected with a warning without consuming the one-time initialization, so the call can be fixed and retried.
+
+### Example
+
+```c
+cosyvoice_runtime_params_t params = {0};
+params.backend_path = COSYVOICE_BACKEND_PATH_SKIP;
+if (!cosyvoice_init_runtime(&params, sizeof(params))) {
+    /* handle initialization failure */
+}
+```
+
 ## cosyvoice_init_backend
+
+> **Deprecated:** Legacy alias declared in `cosyvoice-legacy.h`. Use `cosyvoice_init_runtime()`.
 
 ### Syntax
 
@@ -430,13 +614,15 @@ COSYVOICE_API void cosyvoice_init_backend();
 
 ### Description
 
-Initializes the default backend runtime.
+Legacy alias for `cosyvoice_init_runtime()` with default runtime parameters and `backend_path = COSYVOICE_BACKEND_PATH_SKIP`.
 
 ### Remarks
 
-Call before creating contexts when the selected backend requires explicit initialization.
+Sets the default log callback, initializes ggml timing, applies the memory pool environment, and skips backend shared-library loading. It consumes the one-time runtime initialization.
 
 ## cosyvoice_init_backend_from_path
+
+> **Deprecated:** Legacy alias declared in `cosyvoice-legacy.h`. Use `cosyvoice_init_runtime()` with `backend_path`.
 
 ### Syntax
 
@@ -446,7 +632,7 @@ COSYVOICE_API void cosyvoice_init_backend_from_path(const char* dir_path);
 
 ### Description
 
-Initializes backend runtime using resources located in a custom directory.
+Legacy alias for `cosyvoice_init_runtime()` using `dir_path` as `backend_path`.
 
 ### Parameters
 
@@ -454,7 +640,200 @@ Initializes backend runtime using resources located in a custom directory.
 
 ### Remarks
 
-Loads backend resources from the specified directory and initializes the runtime.
+Loads backend shared libraries from `dir_path`, initializes ggml timing, applies the memory pool environment, and consumes the one-time runtime initialization.
+
+## COSYVOICE_MODEL_PARAMS_FLAG_STRICT_SEED_MODE / _LLM_USE_FLASH_ATTN / _FLOW_USE_FLASH_ATTN / _LLM_ALLOW_KV_CACHE_FALLBACK / _DIT_ALLOW_KV_CACHE_FALLBACK / _LLM_WEIGHT_FUSION / _DIT_WEIGHT_FUSION
+
+### Syntax
+
+```c
+#define COSYVOICE_MODEL_PARAMS_FLAG_STRICT_SEED_MODE            (1u << 0)
+#define COSYVOICE_MODEL_PARAMS_FLAG_LLM_USE_FLASH_ATTN          (1u << 1)
+#define COSYVOICE_MODEL_PARAMS_FLAG_FLOW_USE_FLASH_ATTN         (1u << 2)
+#define COSYVOICE_MODEL_PARAMS_FLAG_LLM_ALLOW_KV_CACHE_FALLBACK (1u << 3)
+#define COSYVOICE_MODEL_PARAMS_FLAG_DIT_ALLOW_KV_CACHE_FALLBACK (1u << 4)
+#define COSYVOICE_MODEL_PARAMS_FLAG_LLM_WEIGHT_FUSION           (1u << 5)
+#define COSYVOICE_MODEL_PARAMS_FLAG_DIT_WEIGHT_FUSION           (1u << 6)
+```
+
+### Description
+
+Bit positions in `cosyvoice_model_params_t::flags`. Each bit aliases the
+corresponding boolean bitfield in the struct. Bits 7-31 are reserved and should
+remain zero.
+
+### Values
+
+- `COSYVOICE_MODEL_PARAMS_FLAG_STRICT_SEED_MODE` (bit 0): `strict_seed_mode`.
+- `COSYVOICE_MODEL_PARAMS_FLAG_LLM_USE_FLASH_ATTN` (bit 1): `llm_use_flash_attn`.
+- `COSYVOICE_MODEL_PARAMS_FLAG_FLOW_USE_FLASH_ATTN` (bit 2): `flow_use_flash_attn`.
+- `COSYVOICE_MODEL_PARAMS_FLAG_LLM_ALLOW_KV_CACHE_FALLBACK` (bit 3): `llm_allow_kv_cache_fallback`.
+- `COSYVOICE_MODEL_PARAMS_FLAG_DIT_ALLOW_KV_CACHE_FALLBACK` (bit 4): `dit_allow_kv_cache_fallback`.
+- `COSYVOICE_MODEL_PARAMS_FLAG_LLM_WEIGHT_FUSION` (bit 5): `llm_weight_fusion`.
+- `COSYVOICE_MODEL_PARAMS_FLAG_DIT_WEIGHT_FUSION` (bit 6): `dit_weight_fusion`.
+
+## COSYVOICE_SCHED_RESERVE_AUTO
+
+### Syntax
+
+```c
+#define COSYVOICE_SCHED_RESERVE_AUTO UINT32_MAX
+```
+
+### Description
+
+Sentinel for `cosyvoice_model_params_t::sched_reserve_frames`: derive the reservation length from `n_max_seq * token_mel_ratio` at load time instead of using a fixed frame count.
+
+## cosyvoice_model_params_t
+
+### Syntax
+
+```c
+typedef struct cosyvoice_model_params
+{
+    union
+    {
+        struct
+        {
+            uint32_t strict_seed_mode : 1;
+            uint32_t llm_use_flash_attn : 1;
+            uint32_t flow_use_flash_attn : 1;
+            uint32_t llm_allow_kv_cache_fallback : 1;
+            uint32_t dit_allow_kv_cache_fallback : 1;
+            uint32_t llm_weight_fusion : 1;
+            uint32_t dit_weight_fusion : 1;
+            uint32_t : 25;
+        };
+        uint32_t flags;
+    };
+    cosyvoice_kv_cache_type_t llm_kv_cache_type;
+    cosyvoice_inference_buffer_policy_t inference_buffer_policy;
+
+    uint32_t n_batch;
+    uint32_t n_max_seq;
+    uint32_t seed;
+    cosyvoice_builtin_sampler_rng_policy_t builtin_sampler_rng_policy;
+    uint32_t n_workers;
+    cosyvoice_sampler_t sampler;
+    void* sampler_ctx;
+
+    cosyvoice_kv_cache_type_t dit_kv_cache_type;
+    uint32_t dit_kv_fixed_slots;
+    uint32_t dit_kv_offloadable_slots;
+    uint32_t dit_kv_cache_length;
+
+    int32_t diffusion_steps;
+    uint32_t dit_kv_actual_fixed_slots;
+    uint32_t dit_kv_actual_offloadable_slots;
+    uint32_t sched_reserve_frames;
+} cosyvoice_model_params_t;
+```
+
+### Description
+
+Flat parameters used when loading a model. This struct combines the legacy `cosyvoice_context_params_t` v1-v4 fields and the C++ flat variants into one C-compatible type for new callers.
+
+### Key fields
+
+- `flags`: Raw bitmask of `COSYVOICE_MODEL_PARAMS_FLAG_*` values. It aliases the seven boolean bitfields; bits 7-31 are reserved and should remain zero.
+- `llm_use_flash_attn`, `flow_use_flash_attn`: Flash-attention toggles for LLM and Flow.
+- `llm_weight_fusion`, `dit_weight_fusion`: Fuse compatible LLM attention q/k/v plus gate/up weights and DiT attention q/k/v weights when the model weights are copied to the backend. Both default to true and are independent; they have no effect on in-place mmap loads.
+- `llm_kv_cache_type`: Requested LLM KV-cache storage type, either unified or packed with `COSYVOICE_MAKE_SEPARATE_KV_CACHE`.
+- `llm_allow_kv_cache_fallback`: Allows fallback to a flash-attention-compatible KV type when unsupported.
+- `inference_buffer_policy`: Strategy for inference-buffer allocation and reuse.
+- `n_batch`, `n_max_seq`, `seed`, `builtin_sampler_rng_policy`: Basic inference and sampling configuration.
+- `sampler`, `sampler_ctx`: Optional custom sampler; `NULL` uses the built-in sampler.
+- `n_workers`: Number of worker slots available after load.
+- `dit_kv_cache_type`, `dit_allow_kv_cache_fallback`: DiT KV-cache storage type and fallback behavior.
+- `dit_kv_fixed_slots`, `dit_kv_offloadable_slots`, `dit_kv_cache_length`: DiT KV-cache slot planning.
+- `diffusion_steps`: Optional flow-matching diffusion step override; `<= 0` keeps metadata/default.
+- `dit_kv_actual_fixed_slots`, `dit_kv_actual_offloadable_slots`: Physical slot/group sharing controls for DiT KV cache.
+- `sched_reserve_frames`: Mel frames to pre-reserve for the Flow scheduler and intermediate buffers at load. `0` disables; `COSYVOICE_SCHED_RESERVE_AUTO` derives `n_max_seq * token_mel_ratio`; `N > 0` is clamped to that maximum. Ignored when a DiT KV cache is configured. A valid `COSYVOICE_SCHED_RESERVE` takes precedence.
+- `strict_seed_mode`: `true` guarantees strict seed reproducibility; `false` skips a small prefill pass.
+
+### Remarks
+
+The seven boolean options share one 32-bit word. Future flags may use reserved bits 7-31; new non-flag fields are appended at the end instead of introducing versioned variants. APIs that accept or return a model-params struct take `params_size` so the library can identify the caller's struct version.
+
+## cosyvoice_init_default_model_params
+
+### Syntax
+
+```c
+COSYVOICE_API bool cosyvoice_init_default_model_params(
+    cosyvoice_model_params_t* params,
+    size_t                    params_size
+);
+```
+
+### Description
+
+Fills `params` with the library defaults for `cosyvoice_model_params_t`. All seven flag bits are enabled.
+
+### Parameters
+
+- `params_size`: Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_model_params_t)`.
+
+### Return value
+
+`true` on success; `false` when `params` is null or `params_size` is not a released struct size.
+
+## cosyvoice_load_model
+
+### Syntax
+
+```c
+COSYVOICE_API cosyvoice_context_t cosyvoice_load_model(const char* filename);
+```
+
+### Description
+
+Loads a model context from a GGUF file using default model parameters.
+
+## cosyvoice_load_model_with_params
+
+### Syntax
+
+```c
+COSYVOICE_API cosyvoice_context_t cosyvoice_load_model_with_params(
+    const char*                       filename,
+    const cosyvoice_model_params_t*   params,
+    size_t                            params_size
+);
+```
+
+### Description
+
+Loads a model context from a GGUF file using explicit model parameters.
+
+### Parameters
+
+- `params`: Model parameters. `NULL` uses defaults.
+- `params_size`: Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_model_params_t)`; ignored when `params` is `NULL`.
+
+## cosyvoice_get_model_params
+
+### Syntax
+
+```c
+COSYVOICE_API bool cosyvoice_get_model_params(
+    cosyvoice_context_t       ctx,
+    cosyvoice_model_params_t* params,
+    size_t                    params_size
+);
+```
+
+### Description
+
+Writes the effective model parameters of the loaded context, including values finalized at load time. In particular, `sched_reserve_frames` reports the concrete number of reserved mel frames rather than `COSYVOICE_SCHED_RESERVE_AUTO`: `0` means no reservation, while an auto or environment-driven reservation reports the resolved frame count. When a DiT KV cache is configured the reservation is skipped, so the field is `0` even if one was requested. `seed` and the sampler fields likewise reflect the active worker state.
+
+### Parameters
+
+- `params_size`: Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_model_params_t)`.
+
+### Return value
+
+`true` on success; `false` when `params` is null or `params_size` is not a released struct size.
 
 ## COSYVOICE_SIMD_CONTROL_SUPPORTED
 
@@ -628,6 +1007,8 @@ The detection part of the API is CPUID-based and fixed at startup; see
 
 ## cosyvoice_init_default_context_params
 
+> **Deprecated:** Legacy API declared in `cosyvoice-legacy.h`. Use `cosyvoice_init_default_model_params()`.
+
 ### Syntax
 
 ```c
@@ -643,6 +1024,8 @@ Fills a context-parameter struct with library defaults.
 - `params`: Output parameter block to initialize.
 
 ## cosyvoice_load_from_file
+
+> **Deprecated:** Legacy loading API declared in `cosyvoice-legacy.h`, including `_with_params` v1-v4. Use `cosyvoice_load_model()` or `cosyvoice_load_model_with_params()`.
 
 ### Syntax
 
@@ -1050,6 +1433,8 @@ Releases a model context and all resources owned by it.
 
 ## cosyvoice_get_context_params
 
+> **Deprecated:** Legacy API declared in `cosyvoice-legacy.h`. Use `cosyvoice_get_model_params()`.
+
 ### Syntax
 
 ```c
@@ -1396,7 +1781,7 @@ COSYVOICE_API cosyvoice_prompt_speech_t cosyvoice_prompt_speech_load_from_file(c
 
 ### Description
 
-Loads prompt-speech features from disk.
+Loads encoded prompt-speech features from disk.
 
 ### Parameters
 
@@ -1416,7 +1801,7 @@ COSYVOICE_API cosyvoice_prompt_speech_t cosyvoice_prompt_speech_load(const void*
 
 ### Description
 
-Loads prompt-speech features from a memory buffer.
+Loads encoded prompt-speech features from a memory buffer.
 
 ### Parameters
 
@@ -1429,7 +1814,8 @@ Prompt-speech handle on success; `NULL` on failure.
 
 ### Remarks
 
-- The data buffer must contain prompt-speech GGUF data with `feat`, `embedding`, `tokens`, and `text` tensors.
+- The data buffer must contain encoded prompt-speech GGUF data with `feat`, `embedding`, `tokens`, and `text` tensors.
+- The GGUF stores extracted features only; the raw audio waveform is not included.
 - A CRC32 checksum is verified if present in the metadata.
 - After loading, the data buffer is no longer needed and can be freed by the caller.
 
@@ -1443,7 +1829,7 @@ COSYVOICE_API bool cosyvoice_prompt_speech_save_to_file(cosyvoice_prompt_speech_
 
 ### Description
 
-Saves a prompt-speech object to disk.
+Saves encoded prompt-speech features to disk.
 
 ### Parameters
 
@@ -1464,7 +1850,7 @@ COSYVOICE_API cosyvoice_prompt_t cosyvoice_prompt_init_from_prompt_speech(cosyvo
 
 ### Description
 
-Builds a prompt object for a model context from prompt-speech features.
+Builds a prompt object for a model context from encoded prompt-speech features.
 
 ### Parameters
 
@@ -2049,7 +2435,7 @@ Reports memory usage components for a loaded context.
 - `token2wav`: Memory used by token2wav intermediates on main device.
 - `buffers`: Internal buffer memory on main device.
 - `cpu_buffers`: Host-side buffer memory.
-- `offloaded_kv_cache`: KV-cache memory offloaded to CPU.
+- `offloaded_kv_cache`: KV-cache memory offloaded to CPU (LLM and DiT caches combined).
 - `random_noise`: CPU memory used by random-noise buffers.
 
 ## cosyvoice_get_memory_usage

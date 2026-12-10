@@ -1,4 +1,5 @@
 ﻿#include "cosyvoice-internal.h"
+#include "cosyvoice-stage-timing.h"
 #include "cosyvoice-text-chunk.h"
 
 #include <algorithm>
@@ -9,6 +10,25 @@
 
 constexpr uint32_t COSYVOICE_TTS_FLAG_MASK = COSYVOICE_TTS_FLAG_TEXT_NORMALIZATION | COSYVOICE_TTS_FLAG_SPLIT_TEXT | COSYVOICE_TTS_FLAG_FAST_SPLIT | COSYVOICE_TTS_FLAG_FADE_IN;
 constexpr double COSYVOICE_TTS_FADE_IN_SECONDS = 0.02;
+
+namespace
+{
+struct text_stage_report
+{
+    double preprocess_ms = 0;
+    double tokenize_ms = 0;
+    uint32_t tokenize_calls = 0;
+
+    ~text_stage_report()
+    {
+        if (!stage_timing_enabled())
+            return;
+        stage_timing_log(format_pooled(
+            "stage timing: text: preprocess={:.1f}ms tokenize={:.1f}ms ({} calls)\n",
+            preprocess_ms, tokenize_ms, tokenize_calls).c_str());
+    }
+};
+}
 
 static constexpr bool is_emoji_cp(uint32_t cp)
 {
@@ -43,9 +63,11 @@ static uint32_t decode_utf8_cp(std::string_view text, std::size_t i, std::size_t
     return cp;
 }
 
-static inline bool strip_emoji(std::string_view text, std::string& result)
+static inline bool strip_emoji(std::string_view text, string& result)
 {
-    result.reserve(text.size());
+    // The TTS context is reused across requests, so this scratch buffer may
+    // still hold text from a previous run. Always start from empty.
+    result.clear();
     bool removed = false;
     bool prev_emoji = false;
     std::size_t i = 0;
@@ -67,20 +89,25 @@ static inline bool strip_emoji(std::string_view text, std::string& result)
         }
         if (drop)
         {
-            removed = true;
+            if (!removed)
+            {
+                result.append(text.data(), i);
+                removed = true;
+            }
             prev_emoji = true;
             i += len;
             continue;
         }
         prev_emoji = false;
-        result.append(text, i, len);
+        if (removed)
+            result.append(text, i, len);
         i += len;
     }
 
     return removed;
 }
 
-struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_prompt, std::string
+struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_prompt, string
 {
     cosyvoice_tts_context(cosyvoice_context_t ctx, cosyvoice_prompt_t prompt)
         : cosyvoice_prompt(*prompt), ctx(ctx),
@@ -103,6 +130,8 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
 
     bool tts_job(const char* text, const char* instruction, float speed, cosyvoice_inference_mode mode, cosyvoice_generated_speech_ptr result, cosyvoice_tts_audio_callback_t callback, void* user_data)
     {
+        text_stage_report text_report;
+
         instruction_cache.resize(prefix_len);
         if (instruction)
         {
@@ -116,16 +145,26 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
             instruction_cache.c_str());
 
         // Remove all emoji from the synthesis text.
+        const stage_mark preprocess_mark;
         auto effective_text = strip_emoji(text, *this) ? c_str() : text;
 
         if (flags & COSYVOICE_TTS_FLAG_TEXT_NORMALIZATION
             && cosyvoice_frontend_util_text_normalize(*this, effective_text, static_cast<uint32_t>(strlen(effective_text)), nullptr))
             effective_text = c_str();
+        text_report.preprocess_ms += preprocess_mark.elapsed_ms();
+
+        auto do_tokenize = [&](auto&&... args)
+        {
+            const stage_mark mark;
+            ctx->tokenize(std::forward<decltype(args)>(args)...);
+            text_report.tokenize_ms += mark.elapsed_ms();
+            ++text_report.tokenize_calls;
+        };
 
         // When splitting is disabled, do a single tokenize+synthesize pass.
         if (!(flags & COSYVOICE_TTS_FLAG_SPLIT_TEXT))
         {
-            ctx->tokenize(effective_text, this, true);
+            do_tokenize(effective_text, this, true);
             return result ? cosyvoice_tts_with_postprocess(get_tokens(), get_n_tokens(), speed, result)
                 : cosyvoice_tts_stream_with_postprocess(get_tokens(), get_n_tokens(), speed, callback, user_data);
         }
@@ -133,7 +172,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
         const auto fragments = cosyvoice_internal::split_into_fragments(effective_text);
         if (fragments.size() <= 1)
         {
-            ctx->tokenize(effective_text, this, true);
+            do_tokenize(effective_text, this, true);
             return result ? cosyvoice_tts_with_postprocess(get_tokens(), get_n_tokens(), speed, result)
                 : cosyvoice_tts_stream_with_postprocess(get_tokens(), get_n_tokens(), speed, callback, user_data);
         }
@@ -145,8 +184,8 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
         // We need m > o + l * (1 + r) so the prefill plus decoded speech tokens fit; solving
         // for l yields the cap below. Falling back to a single call when the budget is
         // pathological keeps behavior consistent with the pre-chunking path.
-        cosyvoice_context_params_t params;
-        ctx->get_context_params(&params);
+        cosyvoice_model_params_t params;
+        ctx->get_model_params(&params);
         cosyvoice_generation_config_t gen_config;
         ctx->get_generation_config(&gen_config);
 
@@ -158,7 +197,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
 
         if (params.n_max_seq <= o + 1u || !(r > 0.0f))
         {
-            ctx->tokenize(effective_text, this, true);
+            do_tokenize(effective_text, this, true);
             return result ? cosyvoice_tts_with_postprocess(get_tokens(), get_n_tokens(), speed, result)
                 : cosyvoice_tts_stream_with_postprocess(get_tokens(), get_n_tokens(), speed, callback, user_data);
         }
@@ -167,7 +206,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
 
         if (max_text_tokens == 0)
         {
-            ctx->tokenize(effective_text, this, true);
+            do_tokenize(effective_text, this, true);
             return result ? cosyvoice_tts_with_postprocess(get_tokens(), get_n_tokens(), speed, result)
                 : cosyvoice_tts_stream_with_postprocess(get_tokens(), get_n_tokens(), speed, callback, user_data);
         }
@@ -176,15 +215,15 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
         // avoiding re-tokenization of each assembled chunk.
         if (flags & COSYVOICE_TTS_FLAG_FAST_SPLIT)
         {
-            std::vector<std::vector<int>> fragment_tokens;
+            vector<vector<int>> fragment_tokens;
             fragment_tokens.reserve(fragments.size());
             {
                 cosyvoice_tokenization_result_impl tok;
                 for (const auto& fragment : fragments)
                 {
                     tok.tokens.clear();
-                    ctx->tokenize(fragment.c_str(), &tok, true);
-                    fragment_tokens.push_back(tok.tokens);
+                    do_tokenize(fragment.data(), static_cast<uint32_t>(fragment.size()), &tok, true);
+                    fragment_tokens.push_back(std::move(tok.tokens));
                 }
             }
             auto chunk_token_list = cosyvoice_internal::reassemble_by_token_budget(
@@ -242,7 +281,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
         const auto token_count = [&](std::string_view fragment) -> std::size_t
             {
                 tokens_scratch.tokens.clear();
-                ctx->tokenize(fragment.data(), static_cast<uint32_t>(fragment.size()), &tokens_scratch, true);
+                do_tokenize(fragment.data(), static_cast<uint32_t>(fragment.size()), &tokens_scratch, true);
                 return tokens_scratch.get_n_tokens();
             };
         const auto chunks = cosyvoice_internal::reassemble_by_token_budget(
@@ -250,7 +289,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
 
         if (chunks.size() <= 1)
         {
-            ctx->tokenize(effective_text, this, true);
+            do_tokenize(effective_text, this, true);
             return result ? cosyvoice_tts_with_postprocess(get_tokens(), get_n_tokens(), speed, result)
                 : cosyvoice_tts_stream_with_postprocess(get_tokens(), get_n_tokens(), speed, callback, user_data);
         }
@@ -269,7 +308,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
                     result->length = 0;
                     return false;
                 }
-                ctx->tokenize(chunk.c_str(), this, true);
+                do_tokenize(chunk.c_str(), this, true);
                 cosyvoice_generated_speech part = {};
                 if (!cosyvoice_tts_with_postprocess(get_tokens(), get_n_tokens(), speed, &part)
                     || !part.data || part.length == 0)
@@ -288,7 +327,7 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
             {
                 if (ctx->is_stop_requested())
                     return false;
-                ctx->tokenize(chunk.c_str(), this, true);
+                do_tokenize(chunk.c_str(), this, true);
                 if (!cosyvoice_tts_stream_with_postprocess(get_tokens(), get_n_tokens(), speed, callback, user_data))
                     return false;
             }
@@ -348,11 +387,11 @@ struct cosyvoice_tts_context : cosyvoice_tokenization_result_impl, cosyvoice_pro
     }
 
     cosyvoice_context_t ctx;
-    std::string instruction_cache;
+    string instruction_cache;
     size_t prefix_len;
     uint32_t flags;
     uint32_t fade_samples;
-    std::vector<float> combined_pcm;
+    vector<float> combined_pcm;
 };
 
 cosyvoice_tts_context_t cosyvoice_tts_context_new(cosyvoice_context_t ctx, cosyvoice_prompt_t prompt)

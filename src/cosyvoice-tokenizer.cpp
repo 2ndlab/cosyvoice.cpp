@@ -1,4 +1,4 @@
-#include "cosyvoice-tokenizer.h"
+﻿#include "cosyvoice-tokenizer.h"
 #include "cosyvoice-loader.h"
 #include "unicode.h"
 
@@ -49,7 +49,7 @@ struct fragment_buffer_variant {
     fragment_buffer_variant(const std::string_view& _raw_text, int64_t _offset, int64_t _length)
         :
         type(fragment_buffer_kind::raw_text),
-        token((int)-1),
+        token(-1),
         raw_text(_raw_text),
         offset(_offset),
         length(_length) {
@@ -75,7 +75,7 @@ struct llm_symbol {
 
 static_assert(std::is_trivially_copyable<llm_symbol>::value, "llm_symbol is not trivially copyable");
 
-template<typename T, typename Container = std::vector<T>, typename Compare = std::less<typename Container::value_type>>
+template<typename T, typename Container = vector<T>, typename Compare = std::less<typename Container::value_type>>
 class llm_priority_queue : public std::priority_queue<T, Container, Compare> {
 public:
     using std::priority_queue<T, Container, Compare>::priority_queue;
@@ -88,6 +88,10 @@ public:
     }
 
     void pop() = delete;
+
+    void clear() {
+        this->c.clear();
+    }
 };
 
 struct llm_bigram_bpe {
@@ -97,34 +101,42 @@ struct llm_bigram_bpe {
         }
     };
 
-    using queue_storage = std::vector<llm_bigram_bpe>;
+    using queue_storage = vector<llm_bigram_bpe>;
     using queue = llm_priority_queue<llm_bigram_bpe, queue_storage, comparator>;
     llm_symbol::index left;
     llm_symbol::index right;
-    std::string text;
+    size_t left_n;
+    size_t right_n;
     int rank;
-    size_t size;
 };
 
 struct llm_tokenizer_bpe : llm_tokenizer {
     explicit llm_tokenizer_bpe(gguf_metadata_loader& loader)
-        : regex(loader.get_string("tokenizer.pre_tokenizer.regex")) {}
+        : splitter(loader.get_string("tokenizer.pre_tokenizer.regex")) {}
 
-    std::string regex;
+    unicode_regex_splitter splitter;
+};
+
+struct llm_tokenizer_bpe_scratch {
+    vector<llm_symbol> symbols;
+    vector<llm_symbol> symbols_final;
+    llm_bigram_bpe::queue    work_queue;
 };
 
 struct llm_tokenizer_bpe_session {
-    llm_tokenizer_bpe_session(const cosyvoice_vocab& vocab, const llm_tokenizer_bpe& tokenizer) : vocab(vocab), tokenizer(tokenizer) {}
+    llm_tokenizer_bpe_session(const cosyvoice_vocab& vocab, const llm_tokenizer_bpe& tokenizer, llm_tokenizer_bpe_scratch& scratch)
+        : vocab(vocab), tokenizer(tokenizer), scratch(scratch) {}
 
-    void tokenize(const std::string_view& text, std::vector<int>& output) {
-        int final_prev_index = -1;
-        const auto word_collection = unicode_regex_split(text, tokenizer.regex);
+    void tokenize(const std::string_view& text, vector<int>& output) {
+        output.reserve(output.size() + text.size());
 
-        symbols_final.clear();
+        const auto word_collection = tokenizer.splitter.split(text);
+
+        scratch.symbols_final.clear();
 
         for (const auto& word : word_collection) {
-            work_queue = llm_bigram_bpe::queue();
-            symbols.clear();
+            scratch.work_queue.clear();
+            scratch.symbols.clear();
 
             int index = 0;
             size_t offset = 0;
@@ -138,25 +150,23 @@ struct llm_tokenizer_bpe_session {
                 sym.prev = index - 1;
                 sym.next = offset == word.size() ? -1 : index + 1;
                 index++;
-                symbols.emplace_back(sym);
+                scratch.symbols.emplace_back(sym);
             }
-            for (int i = 1; i < (int)symbols.size(); ++i) {
+            for (int i = 1; i < (int)scratch.symbols.size(); ++i) {
                 add_new_bigram(i - 1, i);
             }
 
             // build token(s)
-            while (!work_queue.empty()) {
-                auto bigram = work_queue.pop_move();
+            while (!scratch.work_queue.empty()) {
+                auto bigram = scratch.work_queue.pop_move();
 
-                auto& left_symbol = symbols[bigram.left];
-                auto& right_symbol = symbols[bigram.right];
+                auto& left_symbol = scratch.symbols[bigram.left];
+                auto& right_symbol = scratch.symbols[bigram.right];
 
                 if (left_symbol.n == 0 || right_symbol.n == 0) {
                     continue;
                 }
-                std::string left_token = std::string(left_symbol.text, left_symbol.n);
-                std::string right_token = std::string(right_symbol.text, right_symbol.n);
-                if (left_token + right_token != bigram.text) {
+                if (left_symbol.n != bigram.left_n || right_symbol.n != bigram.right_n) {
                     continue;  // Skip this bigram if it's outdated
                 }
 
@@ -167,51 +177,39 @@ struct llm_tokenizer_bpe_session {
                 // remove the right sym from the chain
                 left_symbol.next = right_symbol.next;
                 if (right_symbol.next >= 0) {
-                    symbols[right_symbol.next].prev = bigram.left;
+                    scratch.symbols[right_symbol.next].prev = bigram.left;
                 }
 
                 add_new_bigram(left_symbol.prev, bigram.left);  // left side of current symbol
                 add_new_bigram(bigram.left, left_symbol.next);  // right side of current symbol
             }
 
-            // add the finished tokens to the final list keeping correct order for next and prev
-            for (auto& sym : symbols) {
+            // add the finished tokens to the final list in order
+            for (const auto& sym : scratch.symbols) {
                 if (sym.n > 0) {
-                    sym.prev = final_prev_index;
-                    sym.next = -1;
-                    if (final_prev_index != -1) {
-                        symbols_final[final_prev_index].next = static_cast<int>(symbols_final.size());
-                    }
-                    symbols_final.emplace_back(sym);
-                    final_prev_index = static_cast<int>(symbols_final.size()) - 1;
+                    scratch.symbols_final.emplace_back(sym);
                 }
             }
         }
 
-        symbols = symbols_final;
+        for (const auto& symbol : scratch.symbols_final) {
+            if (symbol.n == 0) {
+                continue;
+            }
 
-        if (!symbols.empty()) {
-            for (int i = 0; i != -1; i = symbols[i].next) {
-                auto& symbol = symbols[i];
-                if (symbol.n == 0) {
-                    continue;
-                }
+            const std::string_view str(symbol.text, symbol.n);
+            const auto token = vocab.text_to_token(str);
 
-                const std::string str = std::string(symbol.text, symbol.n);
-                const auto token = vocab.text_to_token(str);
-
-                if (token == -1) {
-                    for (auto j = str.begin(); j != str.end(); ++j) {
-                        std::string byte_str(1, *j);
-                        auto token_multibyte = vocab.text_to_token(byte_str);
-                        if (token_multibyte != -1) {
-                            output.push_back(token_multibyte);
-                        }
+            if (token == -1) {
+                for (size_t j = 0; j < str.size(); ++j) {
+                    auto token_multibyte = vocab.text_to_token(str.substr(j, 1));
+                    if (token_multibyte != -1) {
+                        output.push_back(token_multibyte);
                     }
                 }
-                else {
-                    output.push_back(token);
-                }
+            }
+            else {
+                output.push_back(token);
             }
         }
     }
@@ -221,43 +219,34 @@ private:
         if (left == -1 || right == -1) {
             return;
         }
-        std::string left_token = std::string(symbols[left].text, symbols[left].n);
-        std::string right_token = std::string(symbols[right].text, symbols[right].n);
-
-        int rank_found = -1;
-
-        rank_found = vocab.find_bpe_rank(left_token, right_token);
+        const auto& left_symbol = scratch.symbols[left];
+        const auto& right_symbol = scratch.symbols[right];
+        const int rank_found = vocab.find_bpe_rank(
+            std::string_view(left_symbol.text, left_symbol.n),
+            std::string_view(right_symbol.text, right_symbol.n));
 
         if (rank_found < 0) {
             return;
         }
 
-        llm_bigram_bpe bigram;
-
-        bigram.left = left;
-        bigram.right = right;
-        bigram.text = left_token + right_token;
-        bigram.size = left_token.size() + right_token.size();
-        bigram.rank = rank_found;
-
-        work_queue.push(bigram);
+        scratch.work_queue.push(llm_bigram_bpe{
+            left, right, left_symbol.n, right_symbol.n, rank_found });
     }
 
     const cosyvoice_vocab&   vocab;
     const llm_tokenizer_bpe& tokenizer;
-
-    std::vector<llm_symbol>  symbols;
-    std::vector<llm_symbol>  symbols_final;
-    llm_bigram_bpe::queue    work_queue;
+    llm_tokenizer_bpe_scratch& scratch;
 };
 
 struct cosyvoice_vocab::impl {
-    void partition_special_tokens(std::forward_list<fragment_buffer_variant>& buffer, bool parse_special) const;
+    void partition_special_tokens(forward_list<fragment_buffer_variant>& buffer, bool parse_special) const;
 
     std::unique_ptr<char[]> text_pool;
+    uint32_t n_id_to_token = 0;
+    uint32_t n_cache_special_tokens = 0;
     std::unordered_map<std::string_view, int> token_to_id;
-    std::vector<token_data>              id_to_token;
-    std::vector<int>                     cache_special_tokens;
+    std::unique_ptr<token_data[]>          id_to_token;
+    std::unique_ptr<int[]>                 cache_special_tokens;
     std::unordered_map<std::pair<std::string_view, std::string_view>, int, pair_hash> bpe_ranks;
     std::unique_ptr<llm_tokenizer>       tokenizer;
 };
@@ -265,15 +254,16 @@ struct cosyvoice_vocab::impl {
 cosyvoice_vocab::cosyvoice_vocab() : pimpl_(new impl()) {}
 cosyvoice_vocab::~cosyvoice_vocab() { if (get_ref_count() == 1) delete pimpl_; }
 
-void cosyvoice_vocab::impl::partition_special_tokens(std::forward_list<fragment_buffer_variant>& buffer, bool parse_special) const {
-    for (const int special_id : cache_special_tokens) {
-        const auto& data = id_to_token.at(special_id);
+void cosyvoice_vocab::impl::partition_special_tokens(forward_list<fragment_buffer_variant>& buffer, bool parse_special) const {
+    for (uint32_t i = 0; i != n_cache_special_tokens; ++i) {
+        const int special_id = cache_special_tokens[i];
+        const auto& data = id_to_token[special_id];
         const auto& text = data.text;
 
         if (!parse_special && data.type == TOKEN_TYPE_CONTROL) continue;
 
         // Split every raw-text fragment around matches for this special token.
-        std::forward_list<fragment_buffer_variant>::iterator it = buffer.begin();
+        forward_list<fragment_buffer_variant>::iterator it = buffer.begin();
         while (it != buffer.end()) {
             auto& fragment = (*it);
 
@@ -367,10 +357,20 @@ void cosyvoice_vocab::load(gguf_metadata_loader& loader) {
     for (int i = 0; i < n_merges; i++)
         pool_size += loader.parser.arr_str(merges_keyidx, i).size();
 
-    pimpl_->id_to_token.resize(n_tokens);
+    uint32_t n_special_tokens = 0;
+    for (int i = 0; i != n_tokens; ++i) {
+        if (toktypes[i] == TOKEN_TYPE_CONTROL)
+            ++n_special_tokens;
+    }
+
+    pimpl_->n_id_to_token = static_cast<uint32_t>(n_tokens);
+    pimpl_->id_to_token = std::make_unique<token_data[]>(n_tokens);
+    pimpl_->n_cache_special_tokens = n_special_tokens;
+    pimpl_->cache_special_tokens = std::make_unique<int[]>(n_special_tokens);
     pimpl_->text_pool = std::make_unique<char[]>(pool_size);
     char* pool = pimpl_->text_pool.get();
     size_t pool_offset = 0;
+    uint32_t cache_special_offset = 0;
 
     for (int i = 0; i != n_tokens; i++) {
         const std::string_view word = loader.parser.arr_str(token_idx, i);
@@ -394,9 +394,10 @@ void cosyvoice_vocab::load(gguf_metadata_loader& loader) {
         token_data.type = static_cast<token_type>(toktypes[i]);
 
         if (token_data.type == TOKEN_TYPE_CONTROL)
-            pimpl_->cache_special_tokens.push_back(i);
+            pimpl_->cache_special_tokens[cache_special_offset++] = i;
     }
-    GGML_ASSERT(pimpl_->id_to_token.size() == pimpl_->token_to_id.size());
+    GGML_ASSERT(pimpl_->n_id_to_token == pimpl_->token_to_id.size());
+    GGML_ASSERT(cache_special_offset == pimpl_->n_cache_special_tokens);
 
     for (int i = 0; i < n_merges; i++) {
         const std::string_view word = loader.parser.arr_str(merges_keyidx, i);
@@ -419,7 +420,7 @@ void cosyvoice_vocab::load(gguf_metadata_loader& loader) {
 
     pimpl_->tokenizer = std::make_unique<llm_tokenizer_bpe>(loader);
 
-    std::sort(pimpl_->cache_special_tokens.begin(), pimpl_->cache_special_tokens.end(),
+    std::sort(pimpl_->cache_special_tokens.get(), pimpl_->cache_special_tokens.get() + pimpl_->n_cache_special_tokens,
         [&](const int a, const int b) {
             return pimpl_->id_to_token[a].text.size() > pimpl_->id_to_token[b].text.size();
         }
@@ -428,18 +429,19 @@ void cosyvoice_vocab::load(gguf_metadata_loader& loader) {
 
 void cosyvoice_vocab::tokenize(
     const std::string_view& raw_text,
-    std::vector<int>& output,
+    vector<int>& output,
     bool parse_special) const {
 
     output.clear();
-    std::forward_list<fragment_buffer_variant> fragment_buffer;
+    forward_list<fragment_buffer_variant> fragment_buffer;
 
     if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
         pimpl_->partition_special_tokens(fragment_buffer, parse_special);
     }
 
-    llm_tokenizer_bpe_session session(*this, *static_cast<llm_tokenizer_bpe*>(pimpl_->tokenizer.get()));
+    static thread_local llm_tokenizer_bpe_scratch scratch;
+    llm_tokenizer_bpe_session session(*this, *static_cast<llm_tokenizer_bpe*>(pimpl_->tokenizer.get()), scratch);
 
     for (const auto& fragment : fragment_buffer) {
         if (fragment.type == fragment_buffer_kind::raw_text) {

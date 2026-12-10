@@ -1,13 +1,11 @@
-#include "cosyvoice-internal.h"
+﻿#include "cosyvoice-internal.h"
 #include "cosyvoice-model.h"
 #include "ggml-cpu-flag.h"
 #include "common.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <format>
 #include <fstream>
 #include <span>
 #include <vector>
@@ -97,6 +95,176 @@ static void set_graph_backends(ggml_cgraph* gf, ggml_backend_sched_t sched, ggml
     }
 }
 
+// Pre-reserves the Flow buffers for a worst-case mel length: the scheduler
+// compute buffers plus the intermediate buffer that carries the DiT step state
+// and the accumulated mel. When a graph needs more space than the reserved
+// one, the scheduler frees the whole buffer and allocates it again at the new
+// size (plus a backend synchronization), and the intermediate buffer grows the
+// same way as the per-chunk mel length does, so a streaming request repeats
+// those free+alloc pairs. Reserving up front moves them to load time. `frames`
+// bounds the mel length of the measured graphs. Must be called with the
+// worker to reserve selected as the current worker.
+bool cosyvoice_model_3::reserve_token2wav_sched(uint32_t frames)
+{
+    if (frames == 0)
+        return true;
+
+    const auto& flow = cv3_shared->flow;
+    const auto ratio = static_cast<uint32_t>(std::max(1, flow.token_mel_ratio));
+    const auto lookahead = static_cast<uint32_t>(std::max(0, flow.pre_lookahead_layer.pre_lookahead_len));
+    const auto base_tokens = static_cast<int64_t>((frames + ratio - 1) / ratio) + lookahead + 1;
+
+    auto sched = worker->sched.get();
+    auto backend = worker->backend.get();
+    auto cpu_backend = worker->cpu_backend.get();
+    auto ctx = worker->ctx0.get();
+    auto buft = ggml_backend_get_default_buffer_type(backend);
+    const auto alignment = ggml_backend_buft_get_alignment(buft);
+
+    struct variant_t
+    {
+        bool streaming;
+        uint32_t encode_cut;
+        int64_t step_cut;
+        bool mask;
+    };
+
+    // The masked streaming layout keeps every tensor of the other layouts (the
+    // same mel-length-dependent intermediates plus the mask) and is the largest
+    // one; the plain layout is what a non-streaming request builds first.
+    // Reserving both leaves no buffer growth for any other layout.
+    const variant_t variants[] = {
+        { true,  ratio, ratio, true  },
+        { false, 0,     0,     false },
+    };
+
+    const auto begin = ggml_time_us();
+    const auto before = ggml_backend_sched_get_buffer_size(sched, backend);
+    const auto before_cpu = ggml_backend_sched_get_buffer_size(sched, cpu_backend);
+    int64_t reserved_frames = 0;
+    size_t ditctx_need = 0;
+    bool ok = true;
+
+    for (const auto& variant : variants)
+    {
+        ggml_reset(ctx);
+        ggml_backend_sched_reset(sched);
+
+        // A one-frame prompt keeps the encoder padding independent of the real
+        // prompt; `frames` dominates every measured tensor size.
+        ggml_tensor* token = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, base_tokens);
+        ggml_tensor* prompt_token = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor* prompt_feat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, flow.decoder.estimator.mel_dim, 1);
+        ggml_tensor* embedding = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, flow.spk_embed_affine_layer.weight->ne[0], 1);
+        ggml_set_input(token);
+        ggml_set_input(prompt_token);
+        ggml_set_input(prompt_feat);
+        ggml_set_input(embedding);
+
+        auto encode = flow.build_cgraph_encode(
+            ctx, token, prompt_token, prompt_feat, embedding, shared->op_caps,
+            variant.encode_cut, variant.streaming);
+        reserved_frames = std::max<int64_t>(reserved_frames, encode.mu->ne[1]);
+
+        auto ditctx = flow.decoder.prepare_context(ctx, encode.mu, encode.spks, encode.conds);
+
+        // The intermediate buffer starts with the DiT context region; mirror
+        // the aligned placement the runtime does when reusing the buffer.
+        size_t ctx_need = 0;
+        for (auto tensor : { ditctx.x, ditctx.mu_in, ditctx.spks_in, ditctx.cond_in })
+            ctx_need += get_aligned_size(ggml_backend_buft_get_alloc_size(buft, tensor), alignment);
+        ditctx_need = std::max(ditctx_need, ctx_need);
+
+        auto gf = new_cgraph(ctx);
+        ggml_tensor* t_leaf = nullptr;
+        ggml_tensor* position_ids = nullptr;
+        ggml_tensor* attn_mask = nullptr;
+        auto feat = flow.decoder.build_cgraph_one_step(
+            ctx, ditctx, 1, shared->op_caps, variant.step_cut, t_leaf, position_ids, gf,
+            nullptr, variant.mask ? &attn_mask : nullptr);
+        ggml_build_forward_expand(gf, feat);
+        set_graph_backends(gf, sched, backend, cpu_backend, shared->op_caps);
+
+        if (!ggml_backend_sched_reserve(sched, gf))
+        {
+            ok = false;
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_WARN,
+                "sched reserve: failed to reserve a Flow graph.\n");
+            ggml_backend_sched_reset(sched);
+        }
+    }
+
+    // The intermediate buffer holds the DiT step state (sized by the mel
+    // length) and, after it, the whole accumulated mel; both reach their worst
+    // case together on a single non-streaming pass of `frames` frames.
+    auto speech_feat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, flow.decoder.estimator.mel_dim, frames);
+    auto token2wav_need = ditctx_need
+        + get_aligned_size(ggml_backend_buft_get_alloc_size(buft, speech_feat), alignment);
+
+    const auto token2wav_before = cv3_worker->token2wav_buffer
+        ? ggml_backend_buffer_get_size(cv3_worker->token2wav_buffer.get())
+        : 0;
+
+    // In the shared policies this buffer backs the LLM KV cache too, which has
+    // to keep fitting, so never shrink below the existing allocation.
+    if (shared->params.inference_buffer_policy != COSYVOICE_INFERENCE_BUFFER_POLICY_DEDICATED)
+        token2wav_need = std::max(token2wav_need, token2wav_before);
+
+    if (!cv3_worker->token2wav_buffer || token2wav_need > token2wav_before)
+    {
+        auto* new_buffer = ggml_backend_buft_alloc_buffer(buft, token2wav_need);
+        if (!new_buffer)
+        {
+            ok = false;
+            cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_ERROR,
+                "sched reserve: failed to allocate the token2wav buffer.\n");
+        }
+        else
+            reset_shared_buffer(new_buffer);
+    }
+
+    // The streaming mel cache grows every chunk; reserve the worst-case
+    // capacity once so the per-chunk resize never reallocates.
+    worker->flow_cache.reserve(static_cast<size_t>(frames) * flow.decoder.estimator.mel_dim);
+
+    // The graphs were built in the worker context, so drop the cached LLM graph
+    // and the mask state: the next call has to rebuild them instead of using
+    // tensors that the next graph build would overwrite.
+    worker->gf = nullptr;
+    worker->llm_input = nullptr;
+    worker->llm_probs = nullptr;
+    if (worker->causal_mask)
+    {
+        worker->causal_mask->buffer = nullptr;
+        worker->causal_mask->data = nullptr;
+    }
+
+    const auto after = ggml_backend_sched_get_buffer_size(sched, backend);
+    const auto after_cpu = ggml_backend_sched_get_buffer_size(sched, cpu_backend);
+    const auto token2wav_after = cv3_worker->token2wav_buffer
+        ? ggml_backend_buffer_get_size(cv3_worker->token2wav_buffer.get())
+        : 0;
+    const auto cpu_text = cpu_backend != backend
+        ? format_pooled(" (cpu {:.1f} -> {:.1f} MiB)", before_cpu / 1048576.0, after_cpu / 1048576.0)
+        : string();
+    cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, format_pooled(
+        "sched reserve: {} mel frames, buffers {:.1f} -> {:.1f} MiB{}, token2wav {:.1f} -> {:.1f} MiB, {:.1f} ms{}.\n",
+        reserved_frames,
+        before / 1048576.0, after / 1048576.0, cpu_text,
+        token2wav_before / 1048576.0, token2wav_after / 1048576.0,
+        (ggml_time_us() - begin) / 1000.0,
+        ok ? "" : " (failed)").c_str());
+
+    return ok;
+}
+
+void cosyvoice_model_3::empty_buffer_cache()
+{
+    cosyvoice_model::empty_buffer_cache();
+    if (shared->sched_reserve_frames > 0)
+        reserve_token2wav_sched(static_cast<uint32_t>(shared->sched_reserve_frames));
+}
+
 bool cosyvoice_model_3::token2wav(const int* token_ids, uint32_t n_tokens, float speed, cosyvoice_prompt_t prompt, cosyvoice_generated_speech_ptr result)
 {
     return token2wav_ext(token_ids, n_tokens, speed, prompt, false, true, result);
@@ -125,7 +293,7 @@ struct dit_sched_config
 
     const auto& operator[](int i) const { return graph_config[i]; }
 
-    dit_sched_config(const cosyvoice_context_params_v4_cpp& params, int64_t cut_len, uint32_t offset, bool streaming, bool kv_slidable, int diffusion_steps)
+    dit_sched_config(const cosyvoice_model_params_t& params, int64_t cut_len, uint32_t offset, bool streaming, bool kv_slidable, int diffusion_steps)
         : n(diffusion_steps)
     {
         if (!streaming)
@@ -205,6 +373,85 @@ struct dit_sched_config
     }
 };
 
+static void stage_timing_token2wav_realloc(cosyvoice_worker_context* worker, const char* reason, size_t before, size_t after)
+{
+    ++worker->stage_round.token2wav_reallocs;
+    stage_timing_log(format_pooled(
+        "stage timing: token2wav re-allocated ({}): {:.1f} -> {:.1f} MiB\n",
+        reason, before / 1048576.0, after / 1048576.0).c_str());
+}
+
+static void stage_timing_print(cosyvoice_worker_context* worker, const cosyvoice_3_worker_context* cv3_worker, bool streaming, bool finalize)
+{
+    if (!stage_timing_enabled())
+        return;
+
+    const auto& r = worker->stage_round;
+    auto& s = worker->stage_stream;
+
+    double round_ms = 0;
+    if (r.active)
+    {
+        round_ms = stage_timing_ms(worker->stage_round_begin, ggml_time_us());
+        if (streaming)
+        {
+            s.llm_prefill_ms += r.llm_prefill_ms;
+            s.llm_decode_ms += r.llm_decode_ms;
+            s.llm_epilogue_ms += r.llm_epilogue_ms;
+            s.flow_encode_ms += r.flow_encode_ms;
+            s.dit_ms += r.dit_ms;
+            s.dit_build_ms += r.dit_build_ms;
+            s.dit_compute_ms += r.dit_compute_ms;
+            s.mel_ms += r.mel_ms;
+            s.hift_ms += r.hift_ms;
+            s.round_ms += round_ms;
+            if (worker->stage_chunk_index == 0)
+                s.first_ms = round_ms;
+        }
+    }
+
+    auto line = streaming
+        ? format_pooled("stage timing: chunk {}: ", worker->stage_chunk_index)
+        : string("stage timing: ");
+    if (r.active)
+    {
+        append_format(line, "prefill={:.1f}ms ({} graphs) decode={:.1f}ms ({} tokens, avg {:.1f}ms, {} graphs) epilogue={:.1f}ms ",
+            r.llm_prefill_ms, r.llm_prefill_builds,
+            r.llm_decode_ms, r.llm_decode_calls,
+            r.llm_decode_calls != 0 ? r.llm_decode_ms / r.llm_decode_calls : 0.0,
+            r.llm_decode_builds,
+            r.llm_epilogue_ms);
+    }
+    const auto dit_other_ms = r.dit_ms - r.dit_build_ms - r.dit_compute_ms;
+    append_format(line, "flow={:.1f}ms dit={:.1f}ms ({} steps, avg {:.1f}ms, {} graphs, build={:.1f}ms, compute={:.1f}ms, other={:.1f}ms) mel={:.1f}ms hift={:.1f}ms ({} frames)",
+        r.flow_encode_ms,
+        r.dit_ms, r.dit_steps, r.dit_steps != 0 ? r.dit_ms / r.dit_steps : 0.0, r.dit_builds,
+        r.dit_build_ms, r.dit_compute_ms, dit_other_ms,
+        r.mel_ms,
+        r.hift_ms, r.hift_frames);
+    if (r.active)
+        append_format(line, " round={:.1f}ms buffers={:.1f}MiB t2w={:.1f}MiB", round_ms,
+            ggml_backend_sched_get_buffer_size(worker->sched.get(), worker->backend.get()) / 1048576.0,
+            cv3_worker->token2wav_buffer.get()
+                ? ggml_backend_buffer_get_size(cv3_worker->token2wav_buffer.get()) / 1048576.0
+                : 0.0);
+    if (r.sched_rereserves != 0)
+        append_format(line, " sched_reallocs={}", r.sched_rereserves);
+    if (r.token2wav_reallocs != 0)
+        append_format(line, " t2w_reallocs={}", r.token2wav_reallocs);
+    line += '\n';
+    stage_timing_log(line.c_str());
+
+    if (streaming && finalize)
+        stage_timing_log(format_pooled(
+            "stage timing: stream: chunks={} total={:.1f}ms (first chunk {:.1f}ms) prefill={:.1f}ms decode={:.1f}ms flow={:.1f}ms dit={:.1f}ms (build={:.1f}ms, compute={:.1f}ms) mel={:.1f}ms hift={:.1f}ms\n",
+            worker->stage_chunk_index + 1, s.round_ms, s.first_ms,
+            s.llm_prefill_ms, s.llm_decode_ms, s.flow_encode_ms, s.dit_ms, s.dit_build_ms, s.dit_compute_ms, s.mel_ms, s.hift_ms).c_str());
+
+    worker->stage_round.active = false;
+    ++worker->stage_chunk_index;
+}
+
 bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, float speed, cosyvoice_prompt_t prompt, bool streaming, bool finalize, cosyvoice_generated_speech_ptr result)
 {
     use_count_guard _guard(this);
@@ -229,6 +476,8 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
         worker->chunk_boundaries.clear();
         worker->flow_cache.clear();
         worker->wav_offset = 0;
+        worker->stage_chunk_index = 0;
+        worker->stage_stream = {};
     }
 
     ggml_reset(ctx0.get());
@@ -245,6 +494,7 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     ggml_set_input(embedding);
 
     // Phase 1: Flow encode
+    const stage_mark flow_encode_mark;
     ggml_cgraph* gf = new_cgraph(ctx0.get());
     auto [mu, spks, conds, cut_len] = flow.build_cgraph_encode(ctx0.get(), token, prompt_token, prompt_feat, embedding, op_caps, (flow.decoder.diffusion_steps - params.dit_kv_fixed_slots - params.dit_kv_offloadable_slots) == 0 && streaming ? worker->offset : 0, streaming && !finalize);
     const auto seq_len = mu->ne[1];
@@ -259,10 +509,13 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
 
         if (!token2wav_buffer || size > ggml_backend_buffer_get_size(token2wav_buffer.get()))
         {
+            const auto before = token2wav_buffer ? ggml_backend_buffer_get_size(token2wav_buffer.get()) : 0;
             reset_shared_buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx1.get(), buft));
             // The fresh buffer was allocated for exactly the DiT context tensors,
             // so their region ends at the end of the buffer.
             ditctx_buffer_end = reinterpret_cast<char*>(ggml_backend_buffer_get_base(token2wav_buffer.get())) + size;
+            if (stage_timing_enabled())
+                stage_timing_token2wav_realloc(worker, "dit context", before, ggml_backend_buffer_get_size(token2wav_buffer.get()));
             break;
         }
 
@@ -277,6 +530,7 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
         }
         ditctx_buffer_end = buffer_base;
     } while (false);
+    worker->stage_round.flow_encode_ms += flow_encode_mark.elapsed_ms();
 
     dit_sched_config config(params, cut_len, streaming ? worker->offset : 0, streaming, kv_cache->can_reuse(), flow.decoder.diffusion_steps);
 
@@ -310,6 +564,9 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     else
         full_len = seq_len;
 
+    worker->stage_round.hift_frames = static_cast<uint32_t>(full_len);
+
+    const stage_mark dit_mark;
     float* noise_buffer = shared->noise_callback(COSYVOICE_NOISE_CALLBACK_STAGE_BEFORE_FLOW, noise_req, nullptr, shared->noise_callback_ctx);
     ggml_backend_tensor_set_async(backend.get(), ditctx.x, noise_buffer + noise_req - noise_len, 0, ditctx.x->nb[2]);
 
@@ -317,13 +574,28 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     ggml_tensor* t_leaf;
     ggml_tensor* position_ids;
     ggml_tensor* attn_mask;
+    // The first flow step is fused with the flow encoder, so it can only be
+    // cancelled, not skipped.
+    if (!invoke_stage_callback(COSYVOICE_STAGE_FLOW_STEP, 0))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, "token2wav cancelled before the flow decode steps.\n");
+        return false;
+    }
     if (config[0].cache_kv)
         kv_cache->bind_slot(config[0].phys_slot);
+    const stage_mark dit_build_mark;
     auto feat = flow.decoder.build_cgraph_one_step(ctx0.get(), ditctx, 1, op_caps, config[0].cut_len, t_leaf, position_ids, gf, config[0].cache_kv ? kv_cache : nullptr, config[0].mask ? &attn_mask : nullptr);
     ggml_build_forward_expand(gf, feat);
     set_graph_backends(gf, sched.get(), backend.get(), cpu_backend.get(), op_caps);
     ggml_backend_sched_synchronize(sched.get());
-    ggml_backend_sched_alloc_graph(sched.get(), gf);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf))
+    {
+        worker->status = GGML_STATUS_ALLOC_FAILED;
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_ERROR, "failed to allocate the token2wav graph.\n");
+        return false;
+    }
+    ++worker->stage_round.dit_builds;
+    worker->stage_round.dit_build_ms += dit_build_mark.elapsed_ms();
 
     auto stage_build_after = [&](int step)
     {
@@ -385,28 +657,28 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     memcpy(prompt_feat->data, prompt->prompt_speech_feat.data, prompt_feat->nb[2]);
     memcpy(embedding->data, prompt->flow_embedding.data, embedding->nb[2]);
 
-    auto load_kv = [&](int step)
+    auto load_kv = [&](int step) -> bool
     {
-        if (config[step].load)
-        {
-            const auto kv_len = kv_cache->cur_len;
-            kv_cache->load_slot(backend.get(), sched.get(), config[step].off_group);
-            kv_cache->cur_len = kv_len;
-            return true;
-        }
-        return false;
+        if (!config[step].load) return true;
+
+        const auto kv_len = kv_cache->cur_len;
+        const bool ok = kv_cache->load_slot(backend.get(), sched.get(), config[step].off_group);
+        kv_cache->cur_len = kv_len;
+        return ok;
     };
 
-    load_kv(0);
+    if (!load_kv(0)) return false;
 
+    const stage_mark dit_compute_mark;
     worker->status = ggml_backend_sched_graph_compute(sched.get(), gf);
+    worker->stage_round.dit_compute_ms += dit_compute_mark.elapsed_ms();
     shared->noise_callback(COSYVOICE_NOISE_CALLBACK_STAGE_AFTER_FLOW, noise_req, noise_buffer, shared->noise_callback_ctx);
     if (params.inference_buffer_policy != COSYVOICE_INFERENCE_BUFFER_POLICY_DEDICATED)
         llm_set_kv_cache_len(0);
     if (worker->status != GGML_STATUS_SUCCESS)
         return false;
 
-    auto stage_compute_after = [&](int step)
+    auto stage_compute_after = [&](int step) -> bool
     {
         if (config[step].offload)
         {
@@ -418,13 +690,18 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
             // Only the last step of an offload group round-trips to CPU; earlier
             // steps leave their state in the scratch slot for the group to overwrite.
             if (config[step].store && full_len < params.dit_kv_cache_length)
-                kv_cache->offload_slot(backend.get(), sched.get(), config[step].off_group, kv_cache->cur_len + static_cast<uint32_t>(position_ids->ne[0]));
+            {
+                if (!kv_cache->offload_slot(backend.get(), sched.get(), config[step].off_group, kv_cache->cur_len + static_cast<uint32_t>(position_ids->ne[0])))
+                    return false;
+            }
         }
         if (config[step].slide)
             kv_cache->slide_kv_slot();
+
+        return true;
     };
 
-    stage_compute_after(0);
+    if (!stage_compute_after(0)) return false;
 
     for (auto tensor : std::span(&ditctx.mu_in, 3))
     {
@@ -433,9 +710,20 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
         tensor->view_offs = 0;
         memset(tensor->src, 0, sizeof(tensor->src));
     }
+    ++worker->stage_round.dit_steps;
 
     for (int step = 1; step != flow.decoder.diffusion_steps; ++step)
     {
+        if (!invoke_stage_callback(COSYVOICE_STAGE_FLOW_STEP, step))
+        {
+            if (streaming)
+            {
+                cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, "token2wav cancelled during the flow decode steps.\n");
+                return false;
+            }
+            continue;
+        }
+
         if (is_stop_requested())
         {
             ggml_reset(ctx0.get());
@@ -443,6 +731,8 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
             cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, "token2wav stopped during DiT steps.\n");
             return false;
         }
+
+        ++worker->stage_round.dit_steps;
 
         if (config[step].slice)
         {
@@ -466,14 +756,26 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
             ggml_reset(ctx0.get());
             ggml_backend_sched_reset(sched.get());
 
-            if (load_kv(step) && !kv_cache->can_reuse())
-                ggml_backend_sched_reset(sched.get());
+            if (config[step].load)
+            {
+                if (!load_kv(step)) return false;
+                if (!kv_cache->can_reuse())
+                    ggml_backend_sched_reset(sched.get());
+            }
 
+            const stage_mark step_build_mark;
             gf = new_cgraph(ctx0.get());
             feat = flow.decoder.build_cgraph_one_step(ctx0.get(), ditctx, step + 1, op_caps, config[step].cut_len, t_leaf, position_ids, gf, config[step].cache_kv ? kv_cache : nullptr, config[step].mask ? &attn_mask : nullptr);
             ggml_build_forward_expand(gf, feat);
             set_graph_backends(gf, sched.get(), backend.get(), cpu_backend.get(), op_caps);
-            ggml_backend_sched_alloc_graph(sched.get(), gf);
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf))
+            {
+                worker->status = GGML_STATUS_ALLOC_FAILED;
+                cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_ERROR, "failed to allocate the token2wav graph.\n");
+                return false;
+            }
+            ++worker->stage_round.dit_builds;
+            worker->stage_round.dit_build_ms += step_build_mark.elapsed_ms();
             stage_build_after(step);
         }
         else
@@ -485,17 +787,21 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
             reinterpret_cast<float*>(t_leaf->op_params)[op_caps.fill ? 0 : 1] = t;
             reinterpret_cast<float*>(scale_node->op_params)[0] = dt;
 
-            load_kv(step);
+            if (!load_kv(step)) return false;
         }
 
+        const stage_mark step_compute_mark;
         worker->status = ggml_backend_sched_graph_compute(sched.get(), gf);
+        worker->stage_round.dit_compute_ms += step_compute_mark.elapsed_ms();
         if (worker->status != GGML_STATUS_SUCCESS)
             return false;
 
-        stage_compute_after(step);
+        if (!stage_compute_after(step)) return false;
     }
+    worker->stage_round.dit_ms += dit_mark.elapsed_ms();
 
     // Phase 3: Copy flow output to speech_feat (persistent buffer)
+    const stage_mark mel_mark;
     ggml_reset(ctx1.get());
     const auto cache_length = streaming ? static_cast<int64_t>(worker->flow_cache.size() / feat->ne[0]) : 0;
     ggml_tensor* speech_feat = ggml_new_tensor_2d(ctx1.get(), feat->type, feat->ne[0], feat->ne[1] + cache_length);
@@ -514,11 +820,14 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
         // Size the replacement buffer for the DiT context region plus the mel, so
         // the next call can keep both of them without overlapping. The DiT context
         // is already consumed on this call, so the mel goes to the base here.
+        const auto before = ggml_backend_buffer_get_size(token2wav_buffer.get());
         reset_shared_buffer(ggml_backend_buft_alloc_buffer(
             ggml_backend_buffer_get_type(token2wav_buffer.get()),
             mel_offset + mel_size));
         ggml_backend_tensor_alloc(token2wav_buffer.get(), speech_feat,
             ggml_backend_buffer_get_base(token2wav_buffer.get()));
+        if (stage_timing_enabled())
+            stage_timing_token2wav_realloc(worker, "mel", before, ggml_backend_buffer_get_size(token2wav_buffer.get()));
     }
     if (cache_length != 0)
     {
@@ -551,6 +860,8 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
             kv_cache->cur_len = 0;
         else
             kv_cache->cur_len += static_cast<uint32_t>(position_ids->ne[0]);
+    worker->stage_round.mel_ms += mel_mark.elapsed_ms();
+
     ggml_reset(ctx0.get());
     ggml_backend_sched_reset(sched.get());
     gf = new_cgraph(ctx0.get());
@@ -569,11 +880,33 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     // over the full accumulated mel, so the frame-rate rad cumsum starts from
     // zero and continues the previous chunks' phase by construction — the
     // reference implementation relies on the same property.
+    //
+    // A non-finalized HiFT graph trims its causal overlap from both ends, so it
+    // needs at least one full overlap window of mel. Shorter chunks keep their
+    // mel cached and emit nothing; the next chunk re-renders from the origin.
+    if (streaming && !finalize && speech_feat->ne[0] < shared->hift_overlap)
+    {
+        result->data = nullptr;
+        result->length = 0;
+        return true;
+    }
+
+    const stage_mark hift_mark;
+    if (!invoke_stage_callback(COSYVOICE_STAGE_HIFT_BEGIN, 0))
+    {
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, "token2wav cancelled before the HiFT vocoder.\n");
+        return false;
+    }
     auto [generated_speech, noise] = hift.build_cgraph(ctx0.get(), speech_feat, finalize, nullptr);
     ggml_build_forward_expand(gf, generated_speech);
     set_graph_backends(gf, sched.get(), backend.get(), cpu_backend.get(), op_caps);
 
-    ggml_backend_sched_alloc_graph(sched.get(), gf);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf))
+    {
+        worker->status = GGML_STATUS_ALLOC_FAILED;
+        cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_ERROR, "failed to allocate the token2wav graph.\n");
+        return false;
+    }
 
     for (auto node : ggml_cgraph_node_iterator(gf))
         if (node->op == GGML_OP_IM2COL && node->ne[1] > 0xFFFF)
@@ -598,17 +931,17 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     worker->status = ggml_backend_sched_graph_compute(sched.get(), gf);
     shared->noise_callback(COSYVOICE_NOISE_CALLBACK_STAGE_AFTER_HIFT, noise_req, noise_buffer, shared->noise_callback_ctx);
     worker->wav_offset += result->length;
+    worker->stage_round.hift_ms += hift_mark.elapsed_ms();
 
     static const bool log_phase = std::getenv("COSYVOICE_HIFT_PHASE_LOG") != nullptr;
     if (log_phase && streaming)
     {
-        const auto buf = std::format(
+        const auto buf = format_pooled(
             "hift: prompt_frames={} input_frames={} new_frames={} cache_frames={} emitted_frames={} emitted_total={}\n",
             prompt->prompt_speech_feat.shape[0],
             speech_feat->ne[0], mel_new_frames, cache_length,
             result->length / hift.scale_factor, worker->wav_offset);
         cosyvoice_call_ggml_log_callback(GGML_LOG_LEVEL_INFO, buf.c_str());
-        std::fprintf(stderr, "%s", buf.c_str());
     }
 
     // Debug aid: append this call's new mel frames so the chunked mel sequence
@@ -627,6 +960,8 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
         out.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size() * sizeof(float)));
     }
+
+    stage_timing_print(worker, cv3_worker, streaming, finalize);
 
     return worker->status == GGML_STATUS_SUCCESS;
 }
