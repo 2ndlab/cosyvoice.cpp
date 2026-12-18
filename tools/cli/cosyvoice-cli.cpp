@@ -1,8 +1,4 @@
-#ifdef _MSC_VER
-    #define _CRT_SECURE_NO_WARNINGS
-#endif
-
-#include "tool_common_cosyvoice.h"
+﻿#include "tool_common_cosyvoice.h"
 #ifndef COSYVOICE_CLI_NO_PLAYBACK
     #include "cli_audio_player.h"
 #else
@@ -306,21 +302,6 @@ static bool parse_seed_policy_arg(const std::string& value, cli_options::seed_po
     return false;
 }
 
-static const char* seed_policy_to_string(cli_options::seed_policy_mode policy)
-{
-    switch (policy)
-    {
-    case cli_options::seed_policy_mode::auto_mode:
-        return "auto";
-    case cli_options::seed_policy_mode::fixed:
-        return "fixed";
-    case cli_options::seed_policy_mode::random:
-        return "random";
-    default:
-        return "unknown";
-    }
-}
-
 static cli_options::seed_policy_mode resolve_seed_policy_mode(const cli_options& options)
 {
     if (options.has_seed_policy && options.seed_policy != cli_options::seed_policy_mode::auto_mode)
@@ -401,8 +382,9 @@ static void print_usage(const char* argv0)
     printf("  --max-llm-len <value>                       Maximum LLM sequence length. Default: " COSYVOICE_DEFAULT_LLM_MAX_SEQ_LEN_STR ".\n");
     printf("  --threads, -j <value>                       CPU thread count. Default: 0 (hardware concurrency).\n");
     printf("  --memory-pool <size>                        Preallocate the process-wide C++ container pool.\n");
-    printf("                                              Accepts bytes or a K/M/G suffix (e.g. 64MiB). 0 disables.\n");
-    printf("                                              Default: 0 (or the COSYVOICE_MEMORY_POOL_BYTES env var).\n");
+    printf("                                              Accepts bytes or a K/M/G suffix (e.g. 64MiB).\n");
+    printf("                                              Default: 4MiB (or COSYVOICE_MEMORY_POOL_BYTES when valid).\n");
+    printf("                                              0 defers to the env var, -1 disables the pool.\n");
     printf("                                              Ignored by --list-backends and --frontend-only.\n");
     printf("  --sched-reserve <frames|auto|off>           Pre-reserve Flow scheduler buffers at model load for this\n");
     printf("                                              many mel frames. auto/0 derives from --max-llm-len; off disables.\n");
@@ -498,7 +480,7 @@ static void print_usage(const char* argv0)
     printf("\nDefaults and sources:\n");
     printf("  CLI defaults: speed=1.0, max-llm-len=" COSYVOICE_DEFAULT_LLM_MAX_SEQ_LEN_STR ", threads=0 (hardware concurrency),\n");
     printf("                llm-kv-cache-type=k=q8_0,v=q4_0,fallback=q8_0, mode=auto,\n");
-    printf("                memory-pool=0 (or COSYVOICE_MEMORY_POOL_BYTES), llm-weight-fusion=1, dit-weight-fusion=1,\n");
+    printf("                memory-pool=4MiB (or COSYVOICE_MEMORY_POOL_BYTES), llm-weight-fusion=1, dit-weight-fusion=1,\n");
     printf("                sched-reserve=off (or COSYVOICE_SCHED_RESERVE).\n");
     printf("  Sampling defaults (temperature/top-k/top-p/win-size/tau-r/token-text ratios) come from model metadata unless overridden.\n");
 }
@@ -649,7 +631,7 @@ static void print_kv_line_u32(const char* key, uint32_t value)
     printf("  %s%-24s%s : %u\n", ANSI_DIM, key, ANSI_RESET, value);
 }
 
-static void print_kv_line_size(const char* key, size_t value)
+[[maybe_unused]] static void print_kv_line_size(const char* key, size_t value)
 {
     printf("  %s%-24s%s : %zu\n", ANSI_DIM, key, ANSI_RESET, value);
 }
@@ -659,7 +641,7 @@ static void print_kv_line_int_with_source(const char* key, int value, bool overr
     printf("  %s%-24s%s : %d (%s)\n", ANSI_DIM, key, ANSI_RESET, value, overridden ? "cli override" : "model default");
 }
 
-static void print_kv_line_float3(const char* key, float value)
+[[maybe_unused]] static void print_kv_line_float3(const char* key, float value)
 {
     printf("  %s%-24s%s : %.3f\n", ANSI_DIM, key, ANSI_RESET, value);
 }
@@ -862,7 +844,7 @@ static const char* enabled_to_string(bool enabled)
     return enabled ? "enabled" : "disabled";
 }
 
-static const char* get_prompt_source(const cli_options& options)
+[[maybe_unused]] static const char* get_prompt_source(const cli_options& options)
 {
 #ifndef COSYVOICE_NO_FRONTEND
     return options.prompt_speech.empty() ? "frontend" : "prompt-speech";
@@ -872,6 +854,7 @@ static const char* get_prompt_source(const cli_options& options)
 #endif
 }
 
+#ifndef COSYVOICE_NO_FRONTEND
 static void print_preload_run_info(const cli_options& options, cli_log_level log_level)
 {
     if (log_level == cli_log_level::quiet)
@@ -903,6 +886,7 @@ static void print_preload_run_info(const cli_options& options, cli_log_level log
             print_kv_line_size("instruction_length", options.instruction.size());
     }
 }
+#endif
 
 static void print_tts_runtime_info(
     const cli_options& options,
@@ -933,10 +917,12 @@ static void print_tts_runtime_info(
             cosyvoice_get_diffusion_steps(ctx),
             options.diffusion_steps > 0 ? "cli override" : "default").c_str());
     if (!options.interactive)
+    {
         if (!options.seed.empty())
             print_kv_line_string("seed", std::format("{} (--seed)", context_params.seed).c_str());
         else
             print_kv_line_string("seed", std::format("{} (random)", context_params.seed).c_str());
+    }
     print_kv_line_string("strict_seed", enabled_to_string(options.strict_seed));
     print_kv_line_string("llm_kv_cache_type",
         std::format("requested: {}, actual: {} ({})",
@@ -1271,6 +1257,7 @@ static void run_interactive_loop(
 
                 std::string play_error;
                 if (!cli_audio_play_pcm_blocking(item->pcm.data(), static_cast<uint32_t>(item->pcm.size()), sample_rate, &play_error))
+                {
                     if (is_playback_interrupted())
                     {
                         ctrl_c_guard._register();
@@ -1278,6 +1265,7 @@ static void run_interactive_loop(
                     }
                     else
                         print_error_log("Error: %s\n", play_error.c_str());
+                }
             }
 #endif
             else
@@ -1796,9 +1784,13 @@ int tool_entry(int argc, char** argv)
         else if (str_casecmp(arg, "--memory-pool") == 0)
         {
             const auto value = get_arg_value();
-            if (!parse_size_arg(value, &options.memory_pool_bytes))
+            if (value && std::strcmp(value, "-1") == 0)
             {
-                print_error_log("Error: invalid --memory-pool value \"%s\". Use a byte count or a K/M/G suffix (e.g. 64MiB).\n", value);
+                options.memory_pool_bytes = COSYVOICE_MEMORY_POOL_BYTES_DISABLED;
+            }
+            else if (!parse_size_arg(value, &options.memory_pool_bytes))
+            {
+                print_error_log("Error: invalid --memory-pool value \"%s\". Use a byte count or a K/M/G suffix (e.g. 64MiB), 0, or -1.\n", value);
                 return 1;
             }
             options.has_memory_pool = true;
@@ -2160,24 +2152,28 @@ int tool_entry(int argc, char** argv)
 
     // Options ignored by --list-backends / --frontend-only should not also
     // report environment-variable precedence.
+#ifndef COSYVOICE_NO_FRONTEND
     const bool options_ignored = options.list_backends || options.frontend_only;
+#else
+    const bool options_ignored = options.list_backends;
+#endif
 
     if (options.has_memory_pool)
     {
-        const char* env = std::getenv("COSYVOICE_MEMORY_POOL_BYTES");
-        if (!options_ignored && env && *env)
+        uint64_t env_bytes = 0;
+        if (!options_ignored && options.memory_pool_bytes != 0 && memory_pool_env_bytes(&env_bytes))
             print_forced_warning_log(
-                "Warning: COSYVOICE_MEMORY_POOL_BYTES is set; it takes precedence over --memory-pool when valid.\n");
+                "Warning: --memory-pool overrides COSYVOICE_MEMORY_POOL_BYTES.\n");
         if (options.list_backends)
             print_forced_warning_log("Warning: --memory-pool is ignored with --list-backends.\n");
     }
 
     if (options.has_sched_reserve || options.sched_reserve_disabled)
     {
-        const char* env = std::getenv("COSYVOICE_SCHED_RESERVE");
-        if (!options_ignored && env && *env)
+        const auto env = get_env_var("COSYVOICE_SCHED_RESERVE");
+        if (!options_ignored && env && !env->empty())
         {
-            if (is_valid_sched_reserve_env(env))
+            if (is_valid_sched_reserve_env(env->c_str()))
                 print_forced_warning_log(
                     "Warning: COSYVOICE_SCHED_RESERVE is set; it takes precedence over --sched-reserve.\n");
             else
@@ -2190,16 +2186,16 @@ int tool_entry(int argc, char** argv)
 
     if (!options_ignored && options.has_llm_weight_fusion && options.llm_weight_fusion)
     {
-        const char* env = std::getenv("COSYVOICE_LLM_WEIGHT_FUSION");
-        if (env && *env && std::strcmp(env, "0") == 0)
+        const auto env = get_env_var("COSYVOICE_LLM_WEIGHT_FUSION");
+        if (env && !env->empty() && *env == "0")
             print_forced_warning_log(
                 "Warning: COSYVOICE_LLM_WEIGHT_FUSION=0 force-disables LLM weight fusion; --llm-weight-fusion=1 has no effect.\n");
     }
 
     if (!options_ignored && options.has_dit_weight_fusion && options.dit_weight_fusion)
     {
-        const char* env = std::getenv("COSYVOICE_DIT_WEIGHT_FUSION");
-        if (env && *env && std::strcmp(env, "0") == 0)
+        const auto env = get_env_var("COSYVOICE_DIT_WEIGHT_FUSION");
+        if (env && !env->empty() && *env == "0")
             print_forced_warning_log(
                 "Warning: COSYVOICE_DIT_WEIGHT_FUSION=0 force-disables DiT weight fusion; --dit-weight-fusion=1 has no effect.\n");
     }
@@ -2244,7 +2240,7 @@ int tool_entry(int argc, char** argv)
         {
             print_error_log("Error: failed to load prompt_speech file \"%s\".\n", options.prompt_speech.c_str());
             if (errno != 0)
-                print_error_log("Reason: %s\n", strerror(errno));
+                print_error_log("Reason: %s\n", format_error(errno).c_str());
             return 1;
         }
     }
@@ -2383,8 +2379,7 @@ int tool_entry(int argc, char** argv)
     stage_start = std::chrono::steady_clock::now();
     cosyvoice_runtime_params_t runtime_params{};
     runtime_params.backend_path = options.backend_path.empty() ? nullptr : options.backend_path.c_str();
-    if (options.has_memory_pool)
-        runtime_params.memory_pool_bytes = options.memory_pool_bytes;
+    runtime_params.memory_pool_bytes = resolve_memory_pool_bytes(options.has_memory_pool, options.memory_pool_bytes);
     cosyvoice_init_runtime(&runtime_params, sizeof(runtime_params));
     timing.backend_init_ms = elapsed_ms(stage_start, std::chrono::steady_clock::now());
 

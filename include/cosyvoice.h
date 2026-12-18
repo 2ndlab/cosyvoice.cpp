@@ -188,30 +188,7 @@ typedef struct cosyvoice_tts_context*   cosyvoice_tts_context_t;        // Handl
 // ----------------------------------------------------------------------------
 
 /**
- * @brief Custom token sampler callback.
- * @param nucleus_probs Candidate tokens after nucleus filtering.
- * @param k Number of items in `nucleus_probs`.
- * @param probs Full probability buffer for the current vocabulary distribution.
- * @param size Number of entries in `probs`.
- * @param sampling_params Active sampling parameters.
- * @param accepted_tokens Full LLM history sampled so far, including any silent tokens the vocoder filter drops.
- * @param n_accepted_tokens Length of that history.
- * @param sampler_ctx User context passed to the callback.
- * @return The selected token id.
- */
-typedef int (*cosyvoice_sampler_t)(
-    cosyvoice_llm_token_prob_t*        nucleus_probs,
-    int                                k,
-    float*                             probs,
-    uint32_t                           size,
-    const cosyvoice_sampling_params_t* sampling_params,
-    int*                               accepted_tokens,
-    uint32_t                           n_accepted_tokens,
-    void*                              sampler_ctx
-);
-
-/**
- * @brief Extended custom token sampler callback that includes the worker number for multi-worker contexts.
+ * @brief Custom LLM token sampler callback.
  * @param nucleus_probs Candidate tokens after nucleus filtering.
  * @param k Number of items in `nucleus_probs`.
  * @param probs Full probability buffer for the current vocabulary distribution.
@@ -223,7 +200,7 @@ typedef int (*cosyvoice_sampler_t)(
  * @param worker_no The index of the worker.
  * @return The selected token id.
  */
-typedef int (*cosyvoice_sampler_ext_t)(
+typedef int (*cosyvoice_llm_sampler_t)(
     cosyvoice_llm_token_prob_t*        nucleus_probs,
     int                                k,
     float*                             probs,
@@ -362,11 +339,7 @@ typedef struct cosyvoice_model_params
 
     uint32_t n_workers; ///< Number of workers to use for inference.
 
-    union
-    {
-        cosyvoice_sampler_t sampler;
-        cosyvoice_sampler_ext_t sampler_ext;
-    }; ///< Optional custom sampler. Pass null to use the built-in sampler.
+    cosyvoice_llm_sampler_t sampler; ///< Optional custom LLM sampler. Pass null to use the built-in sampler.
     void* sampler_ctx; ///< User context for `sampler`. Ignored when using the built-in sampler.
 
     union
@@ -414,6 +387,15 @@ COSYVOICE_API uint32_t cosyvoice_generate_random_seed();
 // ----------------------------------------------------------------------------
 
 /**
+ * @brief Sentinel value for `cosyvoice_runtime_params_t::memory_pool_bytes`.
+ *
+ * Assigning it to `memory_pool_bytes` disables the internal memory pool even when
+ * `COSYVOICE_MEMORY_POOL_BYTES` is set. Any other value takes precedence over the
+ * environment variable.
+ */
+#define COSYVOICE_MEMORY_POOL_BYTES_DISABLED ((size_t)-1)
+
+/**
  * @brief Sentinel value for `cosyvoice_runtime_params_t::backend_path`.
  *
  * Assigning it to `backend_path` skips the backend shared-library scan entirely:
@@ -434,17 +416,17 @@ COSYVOICE_API uint32_t cosyvoice_generate_random_seed();
  */
 typedef struct cosyvoice_runtime_params
 {
-    uint64_t memory_pool_bytes; ///< Size in bytes of the preallocated memory pool. 0 reads `COSYVOICE_MEMORY_POOL_BYTES`; when that variable is unset or invalid, the pool is disabled.
+    size_t memory_pool_bytes;   ///< Size in bytes of the preallocated memory pool. 0 uses `COSYVOICE_MEMORY_POOL_BYTES` when that variable holds a valid byte count, otherwise the pool stays disabled. `COSYVOICE_MEMORY_POOL_BYTES_DISABLED` forces the pool off, and any other value takes precedence over the variable.
     const char* backend_path;   ///< Directory used to load backend resources. NULL uses the default search path; `COSYVOICE_BACKEND_PATH_SKIP` skips loading. Only used during `cosyvoice_init_runtime()`.
 } cosyvoice_runtime_params_t;
 
 /**
  * @brief Initialize process-wide runtime options and backend resources.
- * @param params Optional runtime parameters. When null, `COSYVOICE_MEMORY_POOL_BYTES` is used for the pool, the default backend path is used, and `params_size` is ignored.
+ * @param params Optional runtime parameters. When null, `COSYVOICE_MEMORY_POOL_BYTES` is used for the pool when it holds a valid byte count, the default backend path is used, and `params_size` is ignored.
  * @param params_size Size of the struct `params` points to, in bytes. Pass `sizeof(cosyvoice_runtime_params_t)`. The current build accepts that size; any other value is rejected. Ignored when `params` is null.
  * @return True on success; false when the configuration is invalid, the runtime was already initialized, the GGML major version differs from the build-time `GGML_VERSION`, or the pool cannot be enabled after pooled containers have allocated.
  * @note Call before loading models or tokenizers. The runtime can be initialized only once per process.
- * @note `COSYVOICE_MEMORY_POOL_BYTES` is applied when the library is loaded and takes precedence over `memory_pool_bytes`; an explicit call still initializes backend resources.
+ * @note `memory_pool_bytes` takes precedence over `COSYVOICE_MEMORY_POOL_BYTES`: `0` defers to a valid variable, `COSYVOICE_MEMORY_POOL_BYTES_DISABLED` forces the pool off, and any other value is applied with a warning when the variable is also set. The variable still applies when no runtime parameters are passed and no pool has been enabled yet.
  * @note `backend_path` is only read during this call; the caller may free the string afterwards.
  * @note When `backend_path` is NULL, backend shared libraries are loaded from the default search path; when it is a directory, they are loaded from that directory. Set it to `COSYVOICE_BACKEND_PATH_SKIP` to skip loading and use only backends already linked into the process.
  * @note An unrecognized `params_size` or an incompatible GGML major version is rejected with a warning without consuming the one-time initialization.
@@ -482,7 +464,7 @@ COSYVOICE_API bool cosyvoice_init_runtime(const cosyvoice_runtime_params_t* para
  * `AUTO` (the default) means no cap: the fastest tier the CPU supports and the
  * build includes is used. `SCALAR` disables SIMD at runtime without a rebuild.
  * Values must stay in sync with the internal `simd_level` enum in
- * src/simd-dispatch.h.
+ * src/simd/simd-dispatch.h.
  */
 typedef enum cosyvoice_simd_level
 {
@@ -660,16 +642,16 @@ COSYVOICE_API int cosyvoice_get_diffusion_steps(cosyvoice_context_t ctx);
 // ----------------------------------------------------------------------------
 
 /**
- * @brief Set a custom sampler for token sampling based on LLM logits.
- * @note The sampler is stored on the active worker.
+ * @brief Set a custom LLM sampler for token sampling based on LLM logits.
+ * @note The sampler is shared by all workers of the model context and receives the worker number on each call.
  * @note If the sampler is null, the default nucleus sampler is used.
  */
-COSYVOICE_API void cosyvoice_set_sampler(cosyvoice_context_t ctx, cosyvoice_sampler_t sampler, void* sampler_ctx);
+COSYVOICE_API void cosyvoice_llm_set_sampler(cosyvoice_context_t ctx, cosyvoice_llm_sampler_t sampler, void* sampler_ctx);
 
 /**
- * @brief Get the current active worker's sampler and its context.
+ * @brief Get the current LLM sampler and its context.
  */
-COSYVOICE_API void cosyvoice_get_sampler(cosyvoice_context_t ctx, cosyvoice_sampler_t* sampler, void** sampler_ctx);
+COSYVOICE_API void cosyvoice_llm_get_sampler(cosyvoice_context_t ctx, cosyvoice_llm_sampler_t* sampler, void** sampler_ctx);
 
 /**
  * @brief Get the RNG policy used by the active worker's built-in sampler.

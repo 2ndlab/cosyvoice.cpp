@@ -135,7 +135,7 @@ static void debug_output(const char* text)
     OutputDebugStringA(text);
 }
 #else
-static inline void debug_output(const char* text) {}
+static inline void debug_output(const char*) {}
 #endif
 
 struct cosyvoice_internal_context : cosyvoice_context
@@ -287,7 +287,7 @@ bool cosyvoice_init_runtime(const cosyvoice_runtime_params_t* params, size_t par
     }
 
     const char* backend_path = nullptr;
-    uint64_t requested_bytes = 0;
+    size_t requested_bytes = 0;
     if (params)
     {
         requested_bytes = params->memory_pool_bytes;
@@ -310,12 +310,13 @@ bool cosyvoice_init_runtime(const cosyvoice_runtime_params_t* params, size_t par
 
 void cosyvoice_log_callback_default(ggml_log_level level, const char* text, void* user_data)
 {
+    (void)user_data;
 #ifdef _DEBUG
     constexpr bool verbose = true;
 #else
-    static const bool verbose = std::getenv("COSYVOICE_LOG_VERBOSE")
-        || std::getenv("COSYVOICE_STAGE_TIMING")
-        || std::getenv("COSYVOICE_HIFT_PHASE_LOG");
+    static const bool verbose = get_env_var("COSYVOICE_LOG_VERBOSE").has_value()
+        || get_env_var("COSYVOICE_STAGE_TIMING").has_value()
+        || get_env_var("COSYVOICE_HIFT_PHASE_LOG").has_value();
 #endif
 
 #ifdef _WIN32
@@ -355,7 +356,7 @@ void cosyvoice_log_callback_default(ggml_log_level level, const char* text, void
 
 static bool host_zero_copy_eligible(ggml_backend_t backend)
 {
-    if (const char* env = std::getenv("COSYVOICE_NO_MMAP_ZEROCOPY"); env && *env && std::strcmp(env, "0") != 0)
+    if (const auto env = get_env_var("COSYVOICE_NO_MMAP_ZEROCOPY"); env && !env->empty() && *env != "0")
         return false;
 
     auto* dev = ggml_backend_get_device(backend);
@@ -1084,14 +1085,14 @@ bool cosyvoice_is_backend_uma(cosyvoice_context_t ctx)
     return ctx->is_backend_uma();
 }
 
-void cosyvoice_set_sampler(cosyvoice_context_t ctx, cosyvoice_sampler_t sampler, void* sampler_ctx)
+void cosyvoice_llm_set_sampler(cosyvoice_context_t ctx, cosyvoice_llm_sampler_t sampler, void* sampler_ctx)
 {
-    return ctx->set_sampler(sampler, sampler_ctx);
+    return ctx->llm_set_sampler(sampler, sampler_ctx);
 }
 
-void cosyvoice_get_sampler(cosyvoice_context_t ctx, cosyvoice_sampler_t* sampler, void** sampler_ctx)
+void cosyvoice_llm_get_sampler(cosyvoice_context_t ctx, cosyvoice_llm_sampler_t* sampler, void** sampler_ctx)
 {
-    return ctx->get_sampler(sampler, sampler_ctx);
+    return ctx->llm_get_sampler(sampler, sampler_ctx);
 }
 
 cosyvoice_builtin_sampler_rng_policy_t cosyvoice_get_builtin_sampler_rng_policy(cosyvoice_context_t ctx)

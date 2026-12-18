@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <format>
 #include <forward_list>
 #include <iterator>
@@ -13,6 +15,13 @@
 #include <utility>
 #include <vector>
 
+// The aliases below route container allocations through the process-wide memory
+// pool, which is meant for short-lived per-request scratch (tokenizer buffers,
+// text chunking, normalization, small TTS/worker scratch). Blocks above 32 KiB
+// bypass the pool anyway, and buffers that a context or worker holds for its
+// lifetime would pin the monotonic arena, so use std containers for those: the
+// accumulated PCM of a request (`std::vector<float>` in the TTS context) and the
+// streaming mel cache (`std::vector<float>` on the worker) are examples.
 namespace cosyvoice
 {
     void* memory_allocate(std::size_t bytes, std::size_t alignment);
@@ -105,4 +114,4 @@ static_assert(sizeof(string) == sizeof(std::string), "pooled string must not add
 static_assert(sizeof(wstring) == sizeof(std::wstring), "pooled wstring must not add per-object overhead");
 static_assert(sizeof(vector<int>) == sizeof(std::vector<int>), "pooled vector must not add per-object overhead");
 
-bool cosyvoice_memory_pool_configure(uint64_t requested_bytes);
+bool cosyvoice_memory_pool_configure(std::size_t requested_bytes);

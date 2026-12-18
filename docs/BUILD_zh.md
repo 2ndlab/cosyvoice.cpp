@@ -94,6 +94,7 @@ cmake -B build -DGGML_METAL=ON
 | `GGML_SOURCE_DIR=<path>` | GGML 源码路径（默认 `vendor/ggml`），目录不存在时自动克隆 |
 | `ICU_PREBUILT_DIR=<path>` | ICU 预编译二进制路径（默认 `<build_dir>/_deps/icu`） |
 | `ORT_PREBUILT_DIR=<path>` | ONNX Runtime 预编译二进制路径（默认 `<build_dir>/_deps/onnxruntime`） |
+| `COSYVOICE_ORT_VERSION=<x.y.z>` | 固定自动下载的 ONNX Runtime 版本（默认取 `vX.Y.Z` 中版本号最高的 release tag） |
 | `FFMPEG_PREBUILT_DIR=<path>` | FFmpeg 预编译二进制路径 |
 | `SIMDE_INCLUDE_DIR=<path>` | ARM64/aarch64（含 Android 交叉编译）的 SIMDe 头文件目录（可选，未提供时自动降级为纯标量）——见 [SIMDe（SIMD Everywhere）](#simdesimd-everywhere) |
 
@@ -136,8 +137,8 @@ cmake -B build-noplay -DCMAKE_BUILD_TYPE=Release -DCOSYVOICE_CLI_NO_PLAYBACK=ON
 
 - **PCRE2**：从 `vendor/pcre2` 构建静态库（`pcre2-8`、`pcre2-16`）。
 - **GGML**：使用 `GGML_SOURCE_DIR`（默认 `vendor/ggml`）。若目录不存在，会自动克隆 `https://github.com/ggml-org/ggml.git`。
-- **ICU**（用于文本规范化，除非通过 `COSYVOICE_NO_ICU` 关闭）：解析顺序：`ICU_PREBUILT_DIR` → `find_package(ICU)` → Windows 自动下载 → Linux/macOS 使用系统 ICU。
-- **ONNX Runtime**（用于前端，除非通过 `COSYVOICE_NO_FRONTEND` 关闭）：解析顺序：`ORT_PREBUILT_DIR` → `find_package(onnxruntime)` → 自动下载。
+- **ICU**（用于文本规范化，除非通过 `COSYVOICE_NO_ICU` 关闭）：解析顺序：`ICU_PREBUILT_DIR` → `find_package(ICU)`（系统 ICU）→ 由 `COSYVOICE_ICU_VERSION` 指定的上游发行版（默认 `79.1`，Windows 与 glibc Linux x86_64 自动下载）。发布流程会在配置前移除 runner 上的 `libicu-dev`，因此实际打进产物的是下载分支：系统 ICU 的 soname 随 Ubuntu 版本变化（24.04 是 `libicuuc.so.74`，26.04 是 `.78`）。Linux 下载分支只适用于 glibc 且要求 glibc ≥ 2.39（用的是 Ubuntu 24.04 构建），musl/uClibc/bionic（Alpine、Termux）或更老的 glibc 会直接报错——请改用发行版 ICU。上游没有 Linux arm64 二进制——该架构使用系统 ICU 或从源码编译，见 [Linux 发布构建](#linux-发布构建)。Android 没有下载分支：通过 `ICU_PREBUILT_DIR` 提供 NDK 兼容的 ICU，或使用 `-DCOSYVOICE_NO_ICU=ON`。
+- **ONNX Runtime**（用于前端，除非通过 `COSYVOICE_NO_FRONTEND` 关闭）：解析顺序：`ORT_PREBUILT_DIR` → `find_package(onnxruntime)` → 自动下载。自动下载取 `vX.Y.Z` 中版本号最高的 release tag；可用 `COSYVOICE_ORT_VERSION` 固定版本。
 
 Windows 下预编译依赖 DLL 会复制到可执行文件旁。
 
@@ -156,12 +157,14 @@ cmake -B build \
 也可以直接使用构建目录下的默认预编译依赖位置：
 - `<build_dir>/_deps/icu`
 - `<build_dir>/_deps/onnxruntime`
+- `<build_dir>/_deps/ffmpeg`
 
 只要按期望目录结构把文件放进去，CMake 会自动识别（不需要额外 `-D`）。
 
 期望的关键目录/文件：
 - ICU：`include/unicode/utypes.h`（以及 `lib*` / `bin*` 下的库和 DLL）
 - ONNX Runtime：`include/onnxruntime_c_api.h`（以及 `lib` 下的运行库文件）
+- FFmpeg：`include/libavcodec/avcodec.h`，以及 `lib` 下的共享库（`libav*.so` / `libav*.dylib`）；Windows 下为 `bin/*.dll` 与 `lib/*.lib`
 
 ## SIMDe（SIMD Everywhere）
 
@@ -208,8 +211,8 @@ cmake -B build -DCOSYVOICE_AUDIO_BACKEND=FFMPEG -DFFMPEG_PREBUILT_DIR=/path/to/f
 
 FFmpeg 使用要点：
 
-- 在 Windows 上，构建脚本默认在未提供 `FFMPEG_PREBUILT_DIR` 时下载 BtbN 的预编译 FFmpeg。
-- 在 Linux/macOS 上，若系统提供 FFmpeg（apt/homebrew），项目会优先使用系统库；否则可通过 `FFMPEG_PREBUILT_DIR` 指定预编译位置。
+- 解析顺序：`FFMPEG_PREBUILT_DIR` → 系统 FFmpeg（先 `pkg-config`，再按头文件/库查找）→ 固定版本的 9.1 预编译包下载。下载保证链接的 soname（`avcodec-63.dll` / `libavcodec.so.63`、`@rpath/libavcodec.63.dylib`）不随构建机变化。Windows 与 glibc Linux 使用 BtbN 构建（只适用于 glibc，musl/uClibc/bionic 会直接报错）。macOS 使用 `ispysoftware/agentdvr-ffmpeg-build` 的 LGPLv3 共享构建，并额外下载同一版本的 `ffmpeg-9.1` 发行源码包来提供公共头文件（该归档只含运行时库），`libavutil/avconfig.h` 在配置时生成。该 macOS 构建只支持 Apple silicon（发布产物同样如此）：Intel Mac 或 universal 构建请通过 `FFMPEG_PREBUILT_DIR` 自带 FFmpeg 9.1，或改用 `MINIAUDIO` 后端。发布流程不会链接 Homebrew 的 `ffmpeg`：它不会在配置前安装该包，因此它只作为运行期回退（它是 GPLv3 构建；发布二进制通过 `@rpath` 解析 FFmpeg，因此旁边放一套 LGPL dylib 会优先命中）。从源码构建仍会优先探测系统 FFmpeg；如果本机装有对 `pkg-config` 可见的 Homebrew `ffmpeg`，请设置 `FFMPEG_PREBUILT_DIR` 强制使用下载的 LGPL 构建。
+- Android 没有 FFmpeg 下载分支：请用 `FFMPEG_PREBUILT_DIR` 指向 NDK 兼容的构建，或改用 `MINIAUDIO` 后端。
 - API 层支持 `wav`、`mp3`、`aac`、`flac`、`m4a`、`opus`，但具体可用格式取决于当前链接的 FFmpeg 构建。库会在运行时探测可用编码器，并通过 API / CLI / server 帮助文本暴露支持集合。
 - `m4a` 是这里提供的非标准便捷扩展。OpenAI Speech 标准并没有定义 `m4a`，只在你的客户端/服务端理解这个扩展时使用。
 - 如果客户端请求了运行时不可用的格式，服务/CLI 会建议回退到 `wav` 或 `pcm`。
@@ -218,6 +221,24 @@ FFmpeg 使用要点：
 许可证提醒：
 
 - 本仓库代码采用 MIT 许可。FFmpeg 预编译包可能是 LGPL 或 GPL，取决于编译选项。使用包含 GPL 编码器的 FFmpeg 构建并重新分发时，可能会对你的发行物带来 GPL 约束。详见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#ffmpeg-optional-audio-backend)。
+
+## Linux 发布构建
+
+发布的 Linux 产物在 Ubuntu 24.04 上用 Clang 20 构建（server 的 C23 `#embed` 需要 Clang 19+；24.04 自带仓库里就有 clang-20），因此 glibc 底线是 2.39。与直接使用发行版依赖的构建相比有两点不同：
+
+- **FFmpeg 与 ICU 不走 apt。** `cmake/Dependencies.cmake` 会下载 FFmpeg 9.1（BtbN，LGPL 共享版）和由 `COSYVOICE_ICU_VERSION` 指定的上游 ICU 发行版到 `<build>/_deps`，因此链接的 soname 与 Ubuntu 版本无关。发布流程还会在配置前移除 runner 上的 `libicu-dev`，这正是让 ICU 走下载分支的原因（否则“系统优先”的探测会选中 Ubuntu 24.04 的 ICU 74.2）。ICU 会打进 `icu=ON` 制品，FFmpeg 不会——每个压缩包内的 `DEPENDENCIES.txt` 会写明。发布包只支持 glibc（底线 2.39）：Alpine、Termux 等 musl 系统无法运行，需要从源码构建，并使用发行版 ICU/FFmpeg 加上 musl 版 ONNX Runtime（或 `-DCOSYVOICE_NO_FRONTEND=ON`）。
+- **arm64 从源码编译 ICU。** 上游只提供 Linux x86_64 的 ICU 二进制，所以 `ubuntu-24.04-arm` 原生编译同一版本：
+
+```bash
+ICU_VERSION=79.1   # 与 workflow 的 icu_version 输入保持一致
+curl -fsSLO "https://github.com/unicode-org/icu/releases/download/release-${ICU_VERSION}/icu4c-${ICU_VERSION}-sources.tgz"
+tar xzf "icu4c-${ICU_VERSION}-sources.tgz"
+cd icu/source
+./configure --prefix="$PWD/../../icu-install" --disable-tests --disable-samples \
+            --disable-extras --with-data-packaging=library
+make -j"$(nproc)" && make install
+cmake -B build -DICU_PREBUILT_DIR="$PWD/../../icu-install"
+```
 
 ## 故障排查
 

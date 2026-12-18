@@ -1,15 +1,59 @@
-#include "common.h"
+﻿#include "common.h"
 
 #ifdef _WIN32
     #define NOMINMAX
     #include <Windows.h>
+    #include <cstdlib>
     #include <cstring>
 #else
+    #include <cstdlib>
     #include <sys/mman.h>
     #include <sys/stat.h>
     #include <unistd.h>
     #include <fcntl.h>
 #endif
+
+#include <system_error>
+
+std::optional<std::string> get_env_var(std::string_view name)
+{
+#ifdef _WIN32
+    const std::wstring wide_name = utf8_to_wstr(std::string(name).c_str());
+    wchar_t* buffer = nullptr;
+    size_t buffer_size = 0;
+    const errno_t err = _wdupenv_s(&buffer, &buffer_size, wide_name.c_str());
+    if (err != 0 || !buffer)
+    {
+        std::free(buffer);
+        return std::nullopt;
+    }
+
+    const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
+    if (utf8_len <= 0)
+    {
+        std::free(buffer);
+        return std::nullopt;
+    }
+    std::string value(static_cast<size_t>(utf8_len), '\0');
+    const int written = WideCharToMultiByte(CP_UTF8, 0, buffer, -1, value.data(), utf8_len, nullptr, nullptr);
+    std::free(buffer);
+    if (written != utf8_len)
+        return std::nullopt;
+    value.resize(static_cast<size_t>(utf8_len - 1));
+    return value;
+#else
+    const std::string key(name);
+    const char* value = std::getenv(key.c_str());
+    if (!value)
+        return std::nullopt;
+    return std::string(value);
+#endif
+}
+
+std::string format_error(int errnum)
+{
+    return std::error_code(errnum, std::generic_category()).message();
+}
 
 #ifdef _WIN32
 std::wstring utf8_to_wstr(const char* utf8)
@@ -28,8 +72,9 @@ std::wstring utf8_to_wstr(const char* utf8)
 
 file_mmap::file_mmap() noexcept : data_(nullptr), size_(0), hFile(INVALID_HANDLE_VALUE), hFileMapping(nullptr) {}
 
-file_mmap::file_mmap(const char* pFileName) : hFileMapping(INVALID_HANDLE_VALUE), data_(nullptr),
-hFile(CreateFileW(utf8_to_wstr(pFileName).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+file_mmap::file_mmap(const char* pFileName) : data_(nullptr),
+hFile(CreateFileW(utf8_to_wstr(pFileName).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)),
+hFileMapping(nullptr)
 {
     if (hFile != INVALID_HANDLE_VALUE)
     {
@@ -71,7 +116,7 @@ file_mmap::operator bool() const
 
 file_mmap::file_mmap() noexcept : data_(MAP_FAILED), size_(0), fd(-1) {}
 
-file_mmap::file_mmap(const char* path) : fd(open(path, O_RDONLY)), data_(MAP_FAILED)
+file_mmap::file_mmap(const char* path) : data_(MAP_FAILED), fd(open(path, O_RDONLY))
 {
     if (fd >= 0)
     {

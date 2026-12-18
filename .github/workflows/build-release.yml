@@ -13,13 +13,23 @@ on:
         required: false
         type: string
         default: 'v1.0.0'
+      ort_version:
+        description: 'ONNX Runtime version (e.g. 1.32.0; leave empty for the highest release tag)'
+        required: false
+        type: string
+        default: '1.32.0'
+      icu_version:
+        description: 'ICU version to download when no prebuilt/system ICU is found (e.g. 79.1)'
+        required: false
+        type: string
+        default: '79.1'
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Build All Configurations (${{ matrix.arch }})
+    name: Build All Configurations (${{ matrix.os_name }}-${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,9 +38,15 @@ jobs:
           - os: windows-2025-vs2026
             os_name: windows
             arch: x64
-          - os: ubuntu-26.04
+          - os: windows-11-arm
+            os_name: windows
+            arch: arm64
+          - os: ubuntu-24.04
             os_name: linux
             arch: x86_64
+          - os: ubuntu-24.04-arm
+            os_name: linux
+            arch: arm64
           - os: macos-26
             os_name: macos
             arch: arm64
@@ -45,17 +61,87 @@ jobs:
         shell: bash
         run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
 
+      # Non-x86 targets get the SSE4.2+FMA3 tier only through SIMDe; without the
+      # headers CMake silently falls back to scalar-only kernels (and the build
+      # still succeeds), so every ARM64 job provisions SIMDe explicitly. Cloning
+      # the tip of the default branch keeps all ARM64 artifacts on one SIMDe
+      # revision and avoids the dated release tags; the resolved commit is
+      # recorded in DEPENDENCIES.txt.
+      - name: Install SIMDe (ARM64)
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          git clone --depth=1 https://github.com/simd-everywhere/simde.git "$RUNNER_TEMP/simde"
+          test -f "$RUNNER_TEMP/simde/simde/x86/sse4.2.h"
+          echo "SIMDE_INCLUDE_DIR=$RUNNER_TEMP/simde" >> "$GITHUB_ENV"
+          echo "SIMDE_COMMIT=$(git -C "$RUNNER_TEMP/simde" rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      # FFmpeg and ICU are not taken from the distro: the artifacts link the
+      # upstream FFmpeg 9.1 (BtbN LGPL shared on Windows/Linux, the LGPLv3
+      # build from ispysoftware/agentdvr-ffmpeg-build on macOS) and ICU release
+      # builds selected by the icu_version input, so the linked sonames do not
+      # follow the Ubuntu release (24.04 ships libavcodec.so.60 /
+      # libicuuc.so.74, 26.04 ships .62 / .78). cmake/Dependencies.cmake fetches
+      # all of them into $SHARED_DEPS; on macOS it also downloads the matching
+      # FFmpeg release for the public headers, because the AgentDVR archive is
+      # runtime-only. Homebrew's ffmpeg (GPLv3) is a runtime fallback for macOS
+      # users, never linked or installed by the jobs below.
+      # Clang 20 comes from Ubuntu 24.04's own universe repo (the server's
+      # C23 #embed needs Clang 19+; 24.04's default clang 18 is too old). The
+      # glibc floor of the artifacts is the 24.04 one (2.39).
       - name: Install Dependencies (Ubuntu)
-        if: matrix.os == 'ubuntu-26.04'
+        if: matrix.os_name == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libicu-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev
+          sudo apt-get install -y pkg-config patchelf file xz-utils \
+            clang-20 clang++-20 libomp-20-dev
+          # The artifacts must link the upstream ICU selected by icu_version,
+          # and cmake/Dependencies.cmake probes the system ICU first (the same
+          # resolution order as ONNX Runtime). The runner pre-installs
+          # libicu-dev 74.2, so drop it and let the download branch run. The
+          # runtime package (libicu74) stays: other runner tools may need it.
+          sudo apt-get remove -y libicu-dev
+          echo "CC=clang-20" >> "$GITHUB_ENV"
+          echo "CXX=clang++-20" >> "$GITHUB_ENV"
+
+      # Upstream ICU publishes Linux binaries only for x86_64, so the arm64 job
+      # builds the same release from source. The x86_64 job lets
+      # cmake/Dependencies.cmake download the official Ubuntu 24.04 tarball.
+      - name: Build ICU from source (Linux arm64)
+        if: matrix.os_name == 'linux' && matrix.arch == 'arm64'
+        env:
+          ICU_VERSION: ${{ inputs.icu_version }}
+        run: |
+          set -e
+          # Older ICU releases spell the tag with a dash (release-77-1).
+          ICU_TAG="release-${ICU_VERSION}"
+          SRC_URL="https://github.com/unicode-org/icu/releases/download/${ICU_TAG}/icu4c-${ICU_VERSION}-sources.tgz"
+          if ! curl -fsSL -o "${RUNNER_TEMP}/icu4c-sources.tgz" "$SRC_URL"; then
+            ICU_TAG="release-${ICU_VERSION%%.*}-${ICU_VERSION#*.}"
+            SRC_URL="https://github.com/unicode-org/icu/releases/download/${ICU_TAG}/icu4c-${ICU_VERSION}-sources.tgz"
+            curl -fsSL -o "${RUNNER_TEMP}/icu4c-sources.tgz" "$SRC_URL"
+          fi
+          PREFIX="$PWD/shared_deps/icu"
+          mkdir -p "${RUNNER_TEMP}/icu-src"
+          tar -xzf "${RUNNER_TEMP}/icu4c-sources.tgz" -C "${RUNNER_TEMP}/icu-src"
+          cd "${RUNNER_TEMP}/icu-src/icu/source"
+          ./configure --prefix="${PREFIX}" \
+            --disable-tests --disable-samples --disable-extras \
+            --with-data-packaging=library
+          make -j"$(nproc)"
+          make install
+          test -f "${PREFIX}/include/unicode/utypes.h"
+          grep -q "#define U_ICU_VERSION \"${ICU_VERSION}\"" "${PREFIX}/include/unicode/uvernum.h"
+          ls "${PREFIX}"/lib/libicuuc.so.*
 
       - name: Install Dependencies (macOS)
-        if: matrix.os == 'macos-26'
+        if: matrix.os_name == 'macos'
         run: |
           brew update
-          brew install pkg-config icu4c simde ffmpeg
+          # No `ffmpeg` here: the FFMPEG variant links the LGPL build that CMake
+          # downloads. Installing Homebrew's GPL build before configuring would
+          # make the pkg-config probe win and silently link it instead.
+          brew install pkg-config icu4c
           # icu4c is keg-only, so expose its pkgconfig/include dirs explicitly
           # (feeds -DICU_ROOT in the build step; also lets pkg-config find ICU)
           ICU_PREFIX=$(brew --prefix icu4c 2>/dev/null || brew --prefix icu4c@78)
@@ -63,15 +149,16 @@ jobs:
           echo "PKG_CONFIG_PATH=${ICU_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Setup MSVC Environment
-        if: matrix.os == 'windows-2025-vs2026'
+        if: matrix.os_name == 'windows'
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
 
       - name: Build and Package (Windows)
-        if: matrix.os == 'windows-2025-vs2026'
+        if: matrix.os_name == 'windows'
         shell: pwsh
         run: |
-          $frontends = @("ON", "OFF")
-          $audios = @("NONE", "MINIAUDIO", "FFMPEG")
+          $audios = @("MINIAUDIO", "FFMPEG")
           $icus = @("ON", "OFF")
           
           $cores = $env:NUMBER_OF_PROCESSORS
@@ -80,208 +167,802 @@ jobs:
           $buildDir = "build"
           $sharedDeps = "$PWD\shared_deps"
 
-          foreach ($f in $frontends) {
-            foreach ($a in $audios) {
-              foreach ($i in $icus) {
-                $combo = "frontend-${f}-audio-${a}-icu-${i}"
-                Write-Host "========================================="
-                Write-Host "Building $combo (Cores: $cores)"
-                Write-Host "========================================="
-                
-                $distDir = "dist_$combo"
-                
-                $fStr = if ($f -eq "OFF") { "-no_frontend" } else { "" }
-                $aStr = if ($a -eq "NONE") { "-no_audio" } else { "-$($a.ToLower())" }
-                $iStr = if ($i -eq "OFF") { "-no_icu" } else { "" }
-                $artifactName = "cosyvoice-${{ env.SHORT_SHA }}-${{ matrix.os_name }}-${{ matrix.arch }}$fStr$aStr$iStr"
-                
-                $cmakeArgs = @(
-                  "-B", $buildDir,
-                  "-DCMAKE_BUILD_TYPE=Release",
-                  "-DICU_PREBUILT_DIR=$sharedDeps\icu",
-                  "-DORT_PREBUILT_DIR=$sharedDeps\onnxruntime",
-                  "-DFFMPEG_PREBUILT_DIR=$sharedDeps\ffmpeg",
-                  "-G", "Ninja",
-                  "-DCMAKE_C_COMPILER=cl",
-                  "-DCMAKE_CXX_COMPILER=cl"
-                )
-                
-                # Match llama.cpp's Windows release layout: backends become loadable
-                # modules (ggml-cpu-<isa>.dll) instead of a link-time ggml-cpu.dll,
-                # so the artifact can reuse the GGML libraries a user drops in from
-                # a llama.cpp release. GGML_NATIVE=OFF is required by
-                # GGML_BACKEND_DL.
-                # GGML_CPU_ALL_VARIANTS is deliberately NOT set: it would compile
-                # ggml-cpu once per ISA (9 on MSVC x64), and every one of those
-                # modules is deleted from the artifact again.
-                $cmakeArgs += @("-DGGML_BACKEND_DL=ON", "-DGGML_NATIVE=OFF")
-                
-                if ($f -eq "OFF") { $cmakeArgs += "-DCOSYVOICE_NO_FRONTEND=ON" } else { $cmakeArgs += "-DCOSYVOICE_NO_FRONTEND=OFF" }
-                if ($i -eq "OFF") { $cmakeArgs += "-DCOSYVOICE_NO_ICU=ON" } else { $cmakeArgs += "-DCOSYVOICE_NO_ICU=OFF" }
-                if ($a -eq "NONE") { 
-                  $cmakeArgs += "-DCOSYVOICE_NO_AUDIO=ON" 
-                } else { 
-                  $cmakeArgs += "-DCOSYVOICE_NO_AUDIO=OFF"
-                  $cmakeArgs += "-DCOSYVOICE_AUDIO_BACKEND=$a" 
+          foreach ($a in $audios) {
+            foreach ($i in $icus) {
+              $combo = "audio-$($a.ToLower())-icu-$($i.ToLower())"
+              Write-Host "========================================="
+              Write-Host "Building $combo (Cores: $cores)"
+              Write-Host "========================================="
+              
+              $distDir = "dist_$combo"
+              
+              $aStr = "-$($a.ToLower())"
+              $iStr = if ($i -eq "OFF") { "-no_icu" } else { "" }
+              $artifactName = "cosyvoice-${{ env.SHORT_SHA }}-${{ matrix.os_name }}-${{ matrix.arch }}$aStr$iStr"
+              
+              # C++20 module scanning is broken on the VS 2026 image, so build
+              # cosyvoice-server through the precompiled-header path instead.
+              $cmakeArgs = @(
+                "-B", $buildDir,
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DICU_PREBUILT_DIR=$sharedDeps\icu",
+                "-DORT_PREBUILT_DIR=$sharedDeps\onnxruntime",
+                "-DCOSYVOICE_ORT_VERSION=${{ inputs.ort_version }}",
+                "-DCOSYVOICE_ICU_VERSION=${{ inputs.icu_version }}",
+                "-DFFMPEG_PREBUILT_DIR=$sharedDeps\ffmpeg",
+                "-G", "Ninja",
+                "-DCMAKE_C_COMPILER=cl",
+                "-DCMAKE_CXX_COMPILER=cl",
+                "-DCOSYVOICE_USE_PCH=ON"
+              )
+              
+              # Match llama.cpp's Windows release layout: backends become loadable
+              # modules (ggml-cpu-<isa>.dll) instead of a link-time ggml-cpu.dll,
+              # so the artifact can reuse the GGML libraries a user drops in from
+              # a llama.cpp release. GGML_NATIVE=OFF is required on x86 by
+              # GGML_BACKEND_DL; MSVC on ARM64 is the opposite and cannot build
+              # ggml-cpu without NATIVE=ON. NATIVE only stamps host CPU features
+              # onto the ggml-cpu module, which is deleted from every artifact
+              # anyway. It needs a native ARM64 runner: the probes execute.
+              # GGML_CPU_ALL_VARIANTS is deliberately NOT set: it would compile
+              # ggml-cpu once per ISA (9 on MSVC x64), and every one of those
+              # modules is deleted from the artifact again.
+              $native = if ("${{ matrix.arch }}" -eq "arm64") { "ON" } else { "OFF" }
+              $cmakeArgs += @("-DGGML_BACKEND_DL=ON", "-DGGML_NATIVE=$native")
+              
+              if ($env:SIMDE_INCLUDE_DIR) { $cmakeArgs += "-DSIMDE_INCLUDE_DIR=$env:SIMDE_INCLUDE_DIR" }
+              if ($i -eq "OFF") { $cmakeArgs += "-DCOSYVOICE_NO_ICU=ON" } else { $cmakeArgs += "-DCOSYVOICE_NO_ICU=OFF" }
+              $cmakeArgs += @("-DCOSYVOICE_NO_AUDIO=OFF", "-DCOSYVOICE_AUDIO_BACKEND=$a")
+              
+              & cmake @cmakeArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              
+              # CMake auto-disables SIMD on non-x86 when SIMDe is missing and only
+              # prints a STATUS line. An ARM64 release must not silently ship
+              # scalar-only kernels, so fail here instead.
+              if ("${{ matrix.arch }}" -eq "arm64" -and -not (Select-String -Path "$buildDir\CMakeCache.txt" -Pattern '^COSYVOICE_NO_SIMD:BOOL=OFF$' -Quiet)) {
+                throw "SIMDe was not picked up: the build fell back to scalar-only SIMD"
+              }
+              
+              & cmake --build $buildDir --config Release -j $cores
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              
+              if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+              New-Item -ItemType Directory -Path $distDir | Out-Null
+              
+              $binDir = if (Test-Path "$buildDir\bin\Release") { "$buildDir\bin\Release" } else { "$buildDir\bin" }
+              $libDir = if (Test-Path "$buildDir\lib\Release") { "$buildDir\lib\Release" } else { "$buildDir\lib" }
+              
+              Copy-Item "$binDir\*" "$distDir\" -Recurse -ErrorAction SilentlyContinue
+              Copy-Item "$libDir\*" "$distDir\" -Recurse -ErrorAction SilentlyContinue
+              
+              Copy-Item "$sharedDeps\onnxruntime\lib\onnxruntime*.dll" "$distDir\" -ErrorAction SilentlyContinue
+              
+              # The runtime DLLs that are stripped below (FFmpeg) or trimmed
+              # (ICU converters/tools) are recorded before removal; ICU itself
+              # stays bundled, so list only what actually ships.
+              $avDlls = @(Get-ChildItem "$distDir\av*.dll", "$distDir\sw*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+              $ortDlls = @(Get-ChildItem "$distDir\onnxruntime*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+              $icuVersion = "unknown"
+              if (Test-Path "$sharedDeps\icu\include\unicode\uvernum.h") {
+                $m = Select-String -Path "$sharedDeps\icu\include\unicode\uvernum.h" -Pattern '#define U_ICU_VERSION\s+"([^"]+)"' | Select-Object -First 1
+                if ($m) { $icuVersion = $m.Matches[0].Groups[1].Value }
+              }
+
+              # Exclude specific files completely
+              Remove-Item -Path "$distDir\*.a" -ErrorAction SilentlyContinue
+              Remove-Item -Path "$distDir\*.lib" -ErrorAction SilentlyContinue
+              Remove-Item -Path "$distDir\*.exp" -ErrorAction SilentlyContinue
+              Remove-Item -Path "$distDir\*.pdb" -ErrorAction SilentlyContinue
+              Remove-Item -Path "$distDir\*ggml*" -ErrorAction SilentlyContinue
+              # ICU is bundled into the icu=on variants, so only the unused
+              # converters/tools are dropped here.
+              Remove-Item -Path "$distDir\icuio*.dll", "$distDir\icutu*.dll" -ErrorAction SilentlyContinue
+              # build\bin is shared by all four variants: the icu=on build
+              # copies the ICU DLLs there via POST_BUILD, and the icu=off build
+              # never overwrites them (it does not link ICU). Without this the
+              # no_icu archive would carry ~40 MB of DLLs nothing imports.
+              if ($i -eq "OFF") { Remove-Item -Path "$distDir\*icu*.dll" -ErrorAction SilentlyContinue }
+              Remove-Item -Path "$distDir\av*.dll" -ErrorAction SilentlyContinue
+              Remove-Item -Path "$distDir\sw*.dll" -ErrorAction SilentlyContinue
+              Remove-Item -Path "$distDir\pcre2-config*" -ErrorAction SilentlyContinue
+
+              # ICU DLL list after the trim, so DEPENDENCIES.txt names exactly
+              # what the archive ships.
+              $icuDlls = @(Get-ChildItem "$distDir\*icu*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+              
+              # Ship a plain-text dependency manifest with every variant. The
+              # stripped libraries are the only record of what the build linked
+              # against, and users should not need dumpbin to find out.
+              $ortVersion = "${{ inputs.ort_version }}"
+              if (Test-Path "$sharedDeps\onnxruntime\VERSION_NUMBER") {
+                $pinned = Get-Content "$sharedDeps\onnxruntime\VERSION_NUMBER" -Raw
+                if (-not [string]::IsNullOrWhiteSpace($pinned)) { $ortVersion = $pinned.Trim() }
+              }
+              $cmakeVersion = "unknown"
+              if (Get-Command cmake -ErrorAction SilentlyContinue) {
+                $cmakeVersion = (cmake --version | Select-Object -First 1)
+              }
+              $deps = @(
+                "cosyvoice ${{ matrix.os_name }}-${{ matrix.arch }}",
+                "variant: audio=$($a.ToLower()) icu=$($i.ToLower())",
+                "commit: $env:GITHUB_SHA",
+                "runner: ${{ matrix.os }} ($env:ImageOS $env:ImageVersion)",
+                "compiler: MSVC $env:VCToolsVersion",
+                "cmake: $cmakeVersion",
+                "vc-runtime: Microsoft Visual C++ 2015-2022 Redistributable",
+                "onnxruntime: $ortVersion (bundled: $($ortDlls -join ', '))",
+                "ggml: not bundled - copy the libggml* libraries and libomp.dll from a llama.cpp release built for GGML 1.x"
+              )
+              if ($env:SIMDE_COMMIT) {
+                $deps += "simde: $env:SIMDE_COMMIT (header-only, statically compiled)"
+              }
+              $deps += "notices: LICENSE, THIRD_PARTY_NOTICES.md and licenses/ ship inside this archive"
+              $deps += ""
+              if ($icuDlls.Count -gt 0) {
+                $deps += "icu: $icuVersion (bundled: $($icuDlls -join ', '))"
+              } else {
+                $deps += "icu: not used (no_icu build)"
+              }
+              if ($avDlls.Count -gt 0) {
+                $deps += "ffmpeg: 9.1 (linked, not bundled: $($avDlls -join ', '))"
+                $deps += "  copy the DLLs next to the executables from the FFmpeg 9.1 LGPL shared build"
+                $deps += "  https://github.com/BtbN/FFmpeg-Builds/releases/latest"
+              } else {
+                $deps += "ffmpeg: not used (miniaudio build)"
+              }
+              Set-Content -Path "$distDir\DEPENDENCIES.txt" -Value $deps -Encoding ascii
+
+              # Ship the license texts for everything the archive
+              # redistributes: the project's own license and notices, the
+              # bundled ONNX Runtime binaries (every variant) and ICU
+              # (icu=ON), plus the license files of the statically linked
+              # vendor libraries. Header-only code is compiled into the
+              # binaries, so its license text must ship too: nlohmann/json,
+              # KissFFT, the llama.cpp tokenizer, sse_mathfun and -- on ARM64
+              # only -- SIMDe. THIRD_PARTY_NOTICES.md records each one.
+              $licDirs = @("$distDir\licenses\onnxruntime", "$distDir\licenses\cpp-httplib", "$distDir\licenses\pcre2", "$distDir\licenses\nlohmann\LICENSES")
+              if ($i -eq "ON") { $licDirs += "$distDir\licenses\icu" }
+              foreach ($d in $licDirs) { New-Item -ItemType Directory -Force $d | Out-Null }
+              Copy-Item "LICENSE", "THIRD_PARTY_NOTICES.md" "$distDir\"
+              Copy-Item "$sharedDeps\onnxruntime\LICENSE" "$distDir\licenses\onnxruntime\"
+              Copy-Item "$sharedDeps\onnxruntime\ThirdPartyNotices.txt" "$distDir\licenses\onnxruntime\"
+              Copy-Item "vendor\cpp-httplib\LICENSE" "$distDir\licenses\cpp-httplib\"
+              Copy-Item "vendor\pcre2\LICENCE.md" "$distDir\licenses\pcre2\"
+              # The nlohmann texts live next to json.hpp so they are refreshed
+              # together with the header; the adapted-code texts (KissFFT,
+              # llama.cpp tokenizer, sse_mathfun) live under vendor\licenses\.
+              Copy-Item "vendor\nlohmann\LICENSE.MIT", "vendor\nlohmann\LICENSE.dtoa" "$distDir\licenses\nlohmann\"
+              Copy-Item -Recurse "vendor\nlohmann\LICENSES\*" "$distDir\licenses\nlohmann\LICENSES\"
+              Copy-Item -Recurse "vendor\licenses\*" "$distDir\licenses\"
+              if ($i -eq "ON") {
+                Copy-Item "$sharedDeps\icu\LICENSE" "$distDir\licenses\icu\"
+              }
+              if ($env:SIMDE_INCLUDE_DIR) {
+                New-Item -ItemType Directory -Force "$distDir\licenses\simde" | Out-Null
+                Copy-Item "$env:SIMDE_INCLUDE_DIR\COPYING" "$distDir\licenses\simde\"
+              }
+              # Fail the build instead of publishing an archive that silently
+              # lost a required license text.
+              $licFiles = @(
+                "onnxruntime\LICENSE", "onnxruntime\ThirdPartyNotices.txt",
+                "cpp-httplib\LICENSE", "pcre2\LICENCE.md",
+                "nlohmann\LICENSE.MIT", "nlohmann\LICENSE.dtoa",
+                "nlohmann\LICENSES\Apache-2.0.txt", "nlohmann\LICENSES\CC0-1.0.txt",
+                "kissfft\COPYING", "kissfft\LICENSES\BSD-3-Clause",
+                "llama.cpp\LICENSE", "sse_mathfun\zlib.txt"
+              )
+              foreach ($f in $licFiles) {
+                if (-not (Test-Path "$distDir\licenses\$f")) { throw "missing licenses\$f" }
+              }
+              if ($env:SIMDE_INCLUDE_DIR -and -not (Test-Path "$distDir\licenses\simde\COPYING")) { throw "missing licenses\simde\COPYING" }
+              if ($i -eq "ON" -and -not (Test-Path "$distDir\licenses\icu\LICENSE")) { throw "missing licenses\icu\LICENSE" }
+
+              # 7z (LZMA2) is ~44% smaller than the old Zip archive. The
+              # runners ship 7-Zip; fall back to its default install paths
+              # when it is not on PATH.
+              $archivePath = Join-Path $PWD "${artifactName}.7z"
+              Remove-Item $archivePath -Force -ErrorAction SilentlyContinue
+              $sevenZip = $null
+              $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+              if ($sevenZipCmd) { $sevenZip = $sevenZipCmd.Source }
+              if (-not $sevenZip -or -not (Test-Path $sevenZip)) {
+                $sevenZip = @(
+                  "$env:ProgramFiles\7-Zip\7z.exe",
+                  "${env:ProgramFiles(x86)}\7-Zip\7z.exe",
+                  "${env:ProgramW6432}\7-Zip\7z.exe"
+                ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+              }
+              if (-not $sevenZip) {
+                throw "7-Zip not found; cannot create $archivePath"
+              }
+              Push-Location $distDir
+              try {
+                & $sevenZip a -t7z -mx=9 -mmt=on "$archivePath" * | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                  throw "7-Zip failed to create $archivePath (exit $LASTEXITCODE)"
                 }
-                
-                & cmake @cmakeArgs
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                
-                & cmake --build $buildDir --config Release -j $cores
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                
-                if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
-                New-Item -ItemType Directory -Path $distDir | Out-Null
-                
-                $binDir = if (Test-Path "$buildDir\bin\Release") { "$buildDir\bin\Release" } else { "$buildDir\bin" }
-                $libDir = if (Test-Path "$buildDir\lib\Release") { "$buildDir\lib\Release" } else { "$buildDir\lib" }
-                
-                Copy-Item "$binDir\*" "$distDir\" -Recurse -ErrorAction SilentlyContinue
-                Copy-Item "$libDir\*" "$distDir\" -Recurse -ErrorAction SilentlyContinue
-                
-                # Copy ONNX Runtime if frontend is ON
-                if ($f -eq "ON") {
-                  Copy-Item "$sharedDeps\onnxruntime\lib\onnxruntime*.dll" "$distDir\" -ErrorAction SilentlyContinue
-                } else {
-                  Remove-Item -Path "$binDir\onnxruntime*.dll" -ErrorAction SilentlyContinue
-                }
-                
-                # Exclude specific files completely
-                Remove-Item -Path "$distDir\*.a" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\*.lib" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\*.exp" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\*.pdb" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\*ggml*" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\*icu*" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\av*.dll" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\sw*.dll" -ErrorAction SilentlyContinue
-                Remove-Item -Path "$distDir\pcre2-config*" -ErrorAction SilentlyContinue
-                
-                Compress-Archive -Path "$distDir\*" -DestinationPath "${artifactName}.zip" -Force
+              } finally {
+                Pop-Location
               }
             }
           }
 
       - name: Build and Package (Unix)
-        if: matrix.os != 'windows-2025-vs2026'
+        if: matrix.os_name != 'windows'
         shell: bash
+        env:
+          OS_NAME: ${{ matrix.os_name }}
+          ARCH: ${{ matrix.arch }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          ORT_VERSION: ${{ inputs.ort_version }}
+          ICU_VERSION: ${{ inputs.icu_version }}
         run: |
           set -e
-          FRONTENDS=("ON" "OFF")
-          AUDIOS=("NONE" "MINIAUDIO" "FFMPEG")
+          AUDIOS=("MINIAUDIO" "FFMPEG")
           ICUS=("ON" "OFF")
           
           CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
           
+          # version_gt A B -> succeeds when dotted version A is numerically greater
+          # than B (portable across GNU and BSD awk).
+          version_gt() {
+            awk -v a="$1" -v b="$2" 'BEGIN {
+              n = split(a, x, "."); m = split(b, y, ".")
+              for (i = 1; i <= (n > m ? n : m); i++) {
+                if (x[i] + 0 > y[i] + 0) exit 0
+                if (x[i] + 0 < y[i] + 0) exit 1
+              }
+              exit 1
+            }'
+          }
+
           BUILD_DIR="build"
           SHARED_DEPS="$PWD/shared_deps"
 
           mkdir -p "${SHARED_DEPS}/onnxruntime"
           
-          for f in "${FRONTENDS[@]}"; do
-            for a in "${AUDIOS[@]}"; do
-              for i in "${ICUS[@]}"; do
-                COMBO="frontend-${f}-audio-${a}-icu-${i}"
-                echo "========================================="
-                echo "Building $COMBO (Cores: $CORES)"
-                echo "========================================="
-                
-                DIST_DIR="dist_${COMBO}"
-                
-                if [ "$f" == "OFF" ]; then fStr="-no_frontend"; else fStr=""; fi
-                if [ "$a" == "NONE" ]; then aStr="-no_audio"; else aStr="-$(echo $a | tr '[:upper:]' '[:lower:]')"; fi
-                if [ "$i" == "OFF" ]; then iStr="-no_icu"; else iStr=""; fi
-                ARTIFACT_NAME="cosyvoice-${SHORT_SHA}-${{ matrix.os_name }}-${{ matrix.arch }}${fStr}${aStr}${iStr}"
-                
-                CMAKE_ARGS=(
-                  "-B" "$BUILD_DIR"
-                  "-DCMAKE_BUILD_TYPE=Release"
-                  "-DCMAKE_C_COMPILER=clang"
-                  "-DCMAKE_CXX_COMPILER=${CXX:-clang++}"
-                  "-G" "Ninja"
-                  "-DORT_PREBUILT_DIR=${SHARED_DEPS}/onnxruntime"
-                )
-                
-                if [ -n "$SDKROOT" ]; then CMAKE_ARGS+=("-DCMAKE_OSX_SYSROOT=${SDKROOT}"); fi
-                if [ -n "$ICU_ROOT_PATH" ]; then CMAKE_ARGS+=("-DICU_ROOT=$ICU_ROOT_PATH"); fi
-                
-                # Release artifacts are a FLAT directory (build/bin and build/lib are
-                # merged), so the runtime path has to resolve there:
-                #  - Linux: $ORIGIN is the only entry that resolves; $ORIGIN/../lib
-                #    does not exist. Single-quoted so the shell does not expand it.
-                #  - macOS: dyld has no current-directory fallback for @rpath, and a
-                #    literal CMAKE_BUILD_RPATH entry need not survive CMake, so hand
-                #    the flag to the linker directly.
-                #
-                # Only Linux follows llama.cpp's dlopen backend layout (backends as
-                # loadable libggml-cpu-<isa>.so modules); macOS keeps llama.cpp's
-                # classic versioned dylibs (libggml-cpu.0.dylib,
-                # libggml-metal.0.dylib). GGML_CPU_ALL_VARIANTS is deliberately NOT
-                # set: it would compile ggml-cpu once per ISA and every one of those
-                # modules is deleted from the artifact again.
-                if [ "${{ matrix.os_name }}" = "linux" ]; then
-                  CMAKE_ARGS+=("-DGGML_BACKEND_DL=ON" "-DGGML_NATIVE=OFF" '-DCMAKE_BUILD_RPATH=$ORIGIN')
+          for a in "${AUDIOS[@]}"; do
+            for i in "${ICUS[@]}"; do
+              aLower=$(echo "$a" | tr '[:upper:]' '[:lower:]')
+              iLower=$(echo "$i" | tr '[:upper:]' '[:lower:]')
+              aStr="-${aLower}"
+              COMBO="audio-${aLower}-icu-${iLower}"
+              echo "========================================="
+              echo "Building $COMBO (Cores: $CORES)"
+              echo "========================================="
+              
+              DIST_DIR="dist_${COMBO}"
+              
+              if [ "$i" == "OFF" ]; then iStr="-no_icu"; else iStr=""; fi
+              ARTIFACT_NAME="cosyvoice-${SHORT_SHA}-$OS_NAME-$ARCH${aStr}${iStr}"
+              
+              CMAKE_ARGS=(
+                "-B" "$BUILD_DIR"
+                "-DCMAKE_BUILD_TYPE=Release"
+                "-DCMAKE_C_COMPILER=${CC:-clang}"
+                "-DCMAKE_CXX_COMPILER=${CXX:-clang++}"
+                "-G" "Ninja"
+                "-DORT_PREBUILT_DIR=${SHARED_DEPS}/onnxruntime"
+                "-DCOSYVOICE_ORT_VERSION=$ORT_VERSION"
+                "-DCOSYVOICE_ICU_VERSION=$ICU_VERSION"
+              )
+              
+              if [ -n "$SDKROOT" ]; then CMAKE_ARGS+=("-DCMAKE_OSX_SYSROOT=${SDKROOT}"); fi
+              # The bundled ONNX Runtime dylib is built for macOS 14.0, so pin
+              # that deployment target instead of inheriting the build host's
+              # (macOS 26) and silently requiring the newest macOS. Code must
+              # stay 14.0-clean: libc++ only ships e.g. floating-point
+              # std::from_chars on macOS 26+, so tools/ parses floats via strtof.
+              if [ "$OS_NAME" = "macos" ]; then
+                CMAKE_ARGS+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0")
+              fi
+              # cmake/Dependencies.cmake downloads the FFmpeg 9.1 tree into
+              # ${SHARED_DEPS}/ffmpeg when no system FFmpeg is present (BtbN on
+              # Windows/Linux, the AgentDVR LGPLv3 build plus the matching
+              # FFmpeg release headers on macOS). FFmpeg is never shipped. ICU
+              # is shipped inside the Linux icu=on variants (see the packaging
+              # step below).
+              CMAKE_ARGS+=("-DFFMPEG_PREBUILT_DIR=${SHARED_DEPS}/ffmpeg")
+              if [ "$OS_NAME" = "linux" ]; then
+                CMAKE_ARGS+=("-DICU_PREBUILT_DIR=${SHARED_DEPS}/icu")
+              fi
+              if [ -n "$ICU_ROOT_PATH" ]; then CMAKE_ARGS+=("-DICU_ROOT=$ICU_ROOT_PATH"); fi
+              if [ -n "$SIMDE_INCLUDE_DIR" ]; then CMAKE_ARGS+=("-DSIMDE_INCLUDE_DIR=${SIMDE_INCLUDE_DIR}"); fi
+              
+              # Release artifacts are a FLAT directory (build/bin and build/lib are
+              # merged), so the runtime path has to resolve there:
+              #  - Linux: $ORIGIN is the only entry that resolves; $ORIGIN/../lib
+              #    does not exist. Single-quoted so the shell does not expand it.
+              #    The packaging step rewrites every ELF RUNPATH to $ORIGIN, which
+              #    also drops the build-host paths CMake records.
+              #  - macOS: dyld has no current-directory fallback for @rpath, and a
+              #    literal CMAKE_BUILD_RPATH entry need not survive CMake, so hand
+              #    the flag to the linker directly. SKIP_BUILD_RPATH keeps CMake
+              #    from also baking the Homebrew/ONNX Runtime build directories
+              #    into LC_RPATH; only @loader_path (plus the documented
+              #    Homebrew FFmpeg fallback for the FFMPEG variant) remains.
+              #
+              # Only Linux follows llama.cpp's dlopen backend layout (backends as
+              # loadable libggml-cpu-<isa>.so modules); macOS keeps llama.cpp's
+              # classic versioned dylibs (libggml-cpu.0.dylib,
+              # libggml-metal.0.dylib). GGML_CPU_ALL_VARIANTS is deliberately NOT
+              # set: it would compile ggml-cpu once per ISA and every one of those
+              # modules is deleted from the artifact again.
+              if [ "$OS_NAME" = "linux" ]; then
+                CMAKE_ARGS+=("-DGGML_BACKEND_DL=ON" "-DGGML_NATIVE=OFF" '-DCMAKE_BUILD_RPATH=$ORIGIN')
+              else
+                # @loader_path first: a user who drops the LGPL libav*.dylib
+                # files from the FFmpeg archive next to the executables wins.
+                # Homebrew's ffmpeg (GPLv3, installed by the user) is the
+                # fallback; it lives under /opt/homebrew because the artifacts
+                # are arm64 only.
+                MACOS_RPATH="-Wl,-rpath,@loader_path"
+                if [ "$a" = "FFMPEG" ]; then
+                  MACOS_RPATH="$MACOS_RPATH -Wl,-rpath,/opt/homebrew/opt/ffmpeg/lib"
+                fi
+                CMAKE_ARGS+=("-DCMAKE_SKIP_BUILD_RPATH=ON"
+                             "-DCMAKE_EXE_LINKER_FLAGS=$MACOS_RPATH"
+                             "-DCMAKE_SHARED_LINKER_FLAGS=$MACOS_RPATH")
+              fi
+              
+              if [ "$i" == "OFF" ]; then CMAKE_ARGS+=("-DCOSYVOICE_NO_ICU=ON"); else CMAKE_ARGS+=("-DCOSYVOICE_NO_ICU=OFF"); fi
+              CMAKE_ARGS+=("-DCOSYVOICE_NO_AUDIO=OFF" "-DCOSYVOICE_AUDIO_BACKEND=$a")
+              
+              cmake "${CMAKE_ARGS[@]}"
+
+              # The download branch must have populated $SHARED_DEPS/icu on Linux:
+              # if the runner's system ICU was found instead, the directory stays
+              # empty and the artifact would silently link libicuuc.so.74. Catch
+              # that before building; the version check rejects a stale tree.
+              if [ "$OS_NAME" = "linux" ] && [ "$i" == "ON" ]; then
+                if [ ! -f "${SHARED_DEPS}/icu/include/unicode/utypes.h" ]; then
+                  echo "::error::ICU was not downloaded into ${SHARED_DEPS}/icu (system ICU took precedence?)"
+                  exit 1
+                fi
+                if ! grep -q "U_ICU_VERSION \"${ICU_VERSION}\"" "${SHARED_DEPS}/icu/include/unicode/uvernum.h"; then
+                  echo "::error::ICU in ${SHARED_DEPS}/icu is not the requested ${ICU_VERSION}"
+                  exit 1
+                fi
+              fi
+
+              # On macOS the release artifacts must link the LGPL FFmpeg tree
+              # that CMake downloads, not a system/Homebrew ffmpeg that a
+              # runner image might provide.
+              if [ "$OS_NAME" = "macos" ] && [ "$a" = "FFMPEG" ]; then
+                if [ ! -f "${SHARED_DEPS}/ffmpeg/include/libavcodec/avcodec.h" ] || [ ! -f "${SHARED_DEPS}/ffmpeg/lib/libavcodec.dylib" ]; then
+                  echo "::error::FFmpeg was not downloaded into ${SHARED_DEPS}/ffmpeg (system FFmpeg took precedence?)"
+                  exit 1
+                fi
+              fi
+              
+              # CMake auto-disables SIMD on non-x86 when SIMDe is missing and only
+              # prints a STATUS line. An ARM64 release must not silently ship
+              # scalar-only kernels, so fail here instead.
+              if [ "$ARCH" = "arm64" ] && ! grep -q '^COSYVOICE_NO_SIMD:BOOL=OFF$' "$BUILD_DIR/CMakeCache.txt"; then
+                echo "::error::SIMDe was not picked up: the build fell back to scalar-only SIMD"
+                exit 1
+              fi
+              
+              cmake --build "$BUILD_DIR" --config Release -j "$CORES"
+              
+              rm -rf "$DIST_DIR"
+              mkdir -p "$DIST_DIR"
+              
+              if [ -d "$BUILD_DIR/bin/Release" ]; then BIN_DIR="$BUILD_DIR/bin/Release"; else BIN_DIR="$BUILD_DIR/bin"; fi
+              if [ -d "$BUILD_DIR/lib/Release" ]; then LIB_DIR="$BUILD_DIR/lib/Release"; else LIB_DIR="$BUILD_DIR/lib"; fi
+              
+              # -a preserves symlinks (e.g. ONNX Runtime's versioned dylib chain)
+              cp -a "$BIN_DIR"/* "$DIST_DIR"/ 2>/dev/null || true
+              cp -a "$LIB_DIR"/* "$DIST_DIR"/ 2>/dev/null || true
+              
+              # The frontend is always built, so ONNX Runtime always ships
+              rm -f "$DIST_DIR"/libonnxruntime*
+              cp -a "$SHARED_DEPS"/onnxruntime/lib/libonnxruntime*.so* "$DIST_DIR"/ 2>/dev/null || true
+              cp -a "$SHARED_DEPS"/onnxruntime/lib/libonnxruntime*.dylib* "$DIST_DIR"/ 2>/dev/null || true
+              # Drop ONNX Runtime debug-symbol bundles — large, not needed at runtime
+              find "$DIST_DIR" -name "*.dylib.dSYM" -type d -exec rm -rf {} + 2>/dev/null || true
+              # Upstream ORT macOS release ships the unversioned dylib as a duplicate real
+              # file; replace it with a symlink to the versioned one (runtime only uses
+              # libonnxruntime.1.dylib via its install name)
+              if [ -f "$DIST_DIR/libonnxruntime.dylib" ] && [ -e "$DIST_DIR/libonnxruntime.1.dylib" ]; then
+                rm -f "$DIST_DIR/libonnxruntime.dylib"
+                ln -sfn libonnxruntime.1.dylib "$DIST_DIR/libonnxruntime.dylib"
+              fi
+              
+              # Clean up specific files
+              find "$DIST_DIR" -name "*.a" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*.lib" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*.exp" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*.pdb" -delete 2>/dev/null || true
+              # GGML is never bundled on any platform — users drop the
+              # libggml* shared libraries from a matching llama.cpp release
+              # into the same directory as the executables.
+              find "$DIST_DIR" -name "*ggml*" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*icu*" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*avcodec*" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*avformat*" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*avutil*" -delete 2>/dev/null || true
+              find "$DIST_DIR" -name "*swresample*" -delete 2>/dev/null || true
+
+              # ICU is bundled into the icu=on variants: its soname changes with
+              # every distro generation (libicuuc.so.74 on 24.04, .78 on 26.04),
+              # so "install the matching ICU" is not something users can be
+              # expected to get right. FFmpeg stays unbundled -- DEPENDENCIES.txt
+              # points at the LGPL build users copy the 4 libs from (Homebrew's
+              # GPL build is the documented fallback). The copies happen after
+              # the deletes above, and carry the soname symlinks
+              # (libicuuc.so.<major> -> libicuuc.so.<major>.<minor>), which is
+              # what the loader resolves.
+              if [ "$i" == "ON" ] && [ "$OS_NAME" = "linux" ]; then
+                ICU_LIB_DIR="${SHARED_DEPS}/icu/lib"
+                if ! ls "$ICU_LIB_DIR"/libicuuc.so.* >/dev/null 2>&1; then
+                  echo "::error::ICU libraries not found in $ICU_LIB_DIR; the icu=on variant must bundle them"
+                  exit 1
+                fi
+                for lib in libicuuc libicui18n libicudata; do
+                  cp -a "$ICU_LIB_DIR/${lib}.so."* "$DIST_DIR"/
+                done
+              fi
+
+              if [ "$OS_NAME" = "linux" ]; then
+                # Pin every ELF RUNPATH to $ORIGIN: the flat archive resolves
+                # its own libraries from there, and CMake also records the
+                # ONNX Runtime/ICU/FFmpeg build directories (plus $ORIGIN/../lib,
+                # which does not exist in the archive) that must not leak.
+                find "$DIST_DIR" -maxdepth 1 -type f | while read -r f; do
+                  if file -b "$f" | grep -q '^ELF'; then
+                    patchelf --set-rpath '$ORIGIN' "$f"
+                  fi
+                done
+
+                # Pin the glibc floor implied by the Ubuntu 24.04 image. A
+                # future runner image must not silently raise it: users rely on
+                # the minimum documented in the release notes.
+                # Check every shipped ELF, not just libcosyvoice: the floor is
+                # the highest GLIBC_* version across the archive (the bundled
+                # bundled ICU release build is glibc 2.38, below the gate).
+                GLIBC_MAX=""
+                for f in "$DIST_DIR"/*; do
+                  [ -f "$f" ] && [ ! -L "$f" ] || continue
+                  file -b "$f" | grep -q '^ELF' || continue
+                  # Data-only libraries (e.g. libicudata) carry no versioned
+                  # symbols; under `set -e -o pipefail` the empty grep would
+                  # abort the whole step, so keep the empty result.
+                  VER=$(readelf -sW "$f" | grep -o 'GLIBC_[0-9.]*' | sort -V -u | tail -n1 || true)
+                  if [ -n "$VER" ] && { [ -z "$GLIBC_MAX" ] || version_gt "${VER#GLIBC_}" "${GLIBC_MAX#GLIBC_}"; }; then
+                    GLIBC_MAX="$VER"
+                  fi
+                done
+                if [ -z "$GLIBC_MAX" ] || version_gt "${GLIBC_MAX#GLIBC_}" '2.39'; then
+                  echo "::error::glibc floor changed: artifacts require $GLIBC_MAX (expected <= GLIBC_2.39); update the release notes before publishing"
+                  exit 1
+                fi
+                echo "glibc floor: $GLIBC_MAX"
+
+                # The bundled ICU must satisfy every libicu* NEEDED entry of the
+                # shipped binaries; a missing soname fails at runtime with
+                # "cannot open shared object file".
+                if [ "$i" == "ON" ]; then
+                  NEEDED_ICU=$(for f in "$DIST_DIR"/*; do
+                    [ -f "$f" ] && [ ! -L "$f" ] || continue
+                    file -b "$f" | grep -q '^ELF' || continue
+                    readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(libicu[^]]*\)\]/\1/p'
+                  done | sort -u || true)
+                  for lib in $NEEDED_ICU; do
+                    if [ ! -e "$DIST_DIR/$lib" ]; then
+                      echo "::error::bundled ICU is missing $lib (needed by the shipped binaries)"
+                      exit 1
+                    fi
+                  done
+                fi
+              else
+                # The LGPL FFmpeg build records the full version in its
+                # LC_ID_DYLIB (@rpath/libavcodec.63.24.100.dylib) while Homebrew
+                # records the major soname (/opt/homebrew/opt/ffmpeg/lib/
+                # libavcodec.63.dylib). Rewrite every FFmpeg load command to
+                # @rpath/<name>.<major>.dylib so the archive works with either
+                # runtime -- a dropped-in LGPL copy or the user's Homebrew
+                # build -- and survives 9.x updates that only bump the minor
+                # version. FFmpeg is never bundled, so only our own Mach-O
+                # images are touched; the downloaded dylibs stay pristine.
+                for f in "$DIST_DIR"/*; do
+                  [ -f "$f" ] && [ ! -L "$f" ] || continue
+                  file -b "$f" | grep -q 'Mach-O' || continue
+                  # Capture first: install_name_tool rewrites the file the
+                  # pipeline would otherwise still be reading.
+                  FFMPEG_LOADS=$(otool -L "$f" | awk 'NR > 1 { print $1 }' \
+                                 | grep -E 'lib(avcodec|avformat|avutil|swresample)\.[0-9]+(\.[0-9]+)*\.dylib$' || true)
+                  REWRITTEN=0
+                  while read -r LIB; do
+                    [ -n "$LIB" ] || continue
+                    BASE=${LIB##*/}
+                    NAME=${BASE%%.*}
+                    MAJOR=$(printf '%s' "$BASE" | cut -d. -f2)
+                    TARGET="@rpath/${NAME}.${MAJOR}.dylib"
+                    [ "$LIB" = "$TARGET" ] && continue
+                    install_name_tool -change "$LIB" "$TARGET" "$f"
+                    REWRITTEN=1
+                  done <<< "$FFMPEG_LOADS"
+                  if [ "$REWRITTEN" = "1" ]; then
+                    # install_name_tool invalidates the linker's ad-hoc
+                    # signature; arm64 refuses to start unsigned images.
+                    codesign --force --sign - "$f"
+                  fi
+                done
+
+                # Nothing may keep a minor FFmpeg version or a build-tree path:
+                # the archive has to resolve all four libraries through @rpath.
+                for f in "$DIST_DIR"/*; do
+                  [ -f "$f" ] && [ ! -L "$f" ] || continue
+                  file -b "$f" | grep -q 'Mach-O' || continue
+                  BAD=$(otool -L "$f" | awk 'NR > 1 { print $1 }' \
+                        | grep -E 'lib(avcodec|avformat|avutil|swresample)\.' \
+                        | grep -Ev '^@rpath/lib(avcodec|avformat|avutil|swresample)\.[0-9]+\.dylib$' || true)
+                  if [ -n "$BAD" ]; then
+                    echo "::error::$(basename "$f") references non-major FFmpeg names:"
+                    printf '%s\n' "$BAD"
+                    exit 1
+                  fi
+                  if otool -L "$f" | grep -q "$SHARED_DEPS"; then
+                    echo "::error::$(basename "$f") references the build-time FFmpeg tree"
+                    exit 1
+                  fi
+                done
+
+                # CMAKE_SKIP_BUILD_RPATH must leave @loader_path and (for the
+                # FFMPEG variant) the documented Homebrew fallback as the
+                # only LC_RPATH entries -- no ONNX Runtime/ICU build dirs. The
+                # deployment target must not follow the macOS runner image.
+                MACOS_BINS=("$DIST_DIR/cosyvoice-cli" "$DIST_DIR/cosyvoice-server" "$DIST_DIR/cosyvoice-imatrix" "$DIST_DIR/quantize" "$DIST_DIR"/libcosyvoice.*.dylib)
+                MINOS=""
+                for f in "${MACOS_BINS[@]}"; do
+                  if [ ! -e "$f" ]; then
+                    echo "::error::missing artifact $(basename "$f")"
+                    exit 1
+                  fi
+                  RPATHS=$(otool -l "$f" | awk '/LC_RPATH/{getline; getline; print $2}')
+                  if ! printf '%s\n' "$RPATHS" | grep -qx '@loader_path'; then
+                    echo "::error::missing @loader_path LC_RPATH in $(basename "$f")"
+                    exit 1
+                  fi
+                  if [ "$a" = "FFMPEG" ]; then
+                    ABS=$(printf '%s\n' "$RPATHS" | grep '^/' \
+                          | grep -Ev '^/opt/homebrew/opt/ffmpeg/lib$' || true)
+                  else
+                    ABS=$(printf '%s\n' "$RPATHS" | grep '^/' || true)
+                  fi
+                  if [ -n "$ABS" ]; then
+                    echo "::error::unexpected absolute LC_RPATH in $(basename "$f"):"
+                    printf '%s\n' "$ABS"
+                    exit 1
+                  fi
+                  VER=$(otool -l "$f" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')
+                  if [ -z "$VER" ]; then
+                    echo "::error::missing LC_BUILD_VERSION in $(basename "$f")"
+                    exit 1
+                  fi
+                  if [ -z "$MINOS" ] || version_gt "$VER" "$MINOS"; then
+                    MINOS="$VER"
+                  fi
+                done
+                if version_gt "$MINOS" '14.0'; then
+                  echo "::error::macOS deployment target changed: minos=$MINOS (expected <= 14.0); update the release notes before publishing"
+                  exit 1
+                fi
+                # The bundled ONNX Runtime dylib is prebuilt upstream: it has no
+                # @loader_path LC_RPATH to check, but its minos still bounds the
+                # artifact, so gate it and fold it into the floor we record.
+                for f in "$DIST_DIR"/libonnxruntime*.dylib; do
+                  [ -f "$f" ] && [ ! -L "$f" ] || continue
+                  VER=$(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b && /minos/{print $2; exit} /LC_VERSION_MIN_MACOSX/{v=1} v && /version/{print $2; exit}')
+                  if [ -z "$VER" ]; then
+                    echo "::error::missing LC_BUILD_VERSION in $(basename "$f")"
+                    exit 1
+                  fi
+                  if version_gt "$VER" '14.0'; then
+                    echo "::error::bundled $(basename "$f") requires minos=$VER (expected <= 14.0); update the release notes before publishing"
+                    exit 1
+                  fi
+                  if [ -z "$MINOS" ] || version_gt "$VER" "$MINOS"; then
+                    MINOS="$VER"
+                  fi
+                done
+                echo "macOS minos: $MINOS"
+              fi
+
+              # Ship a plain-text dependency manifest with every variant. The
+              # stripped libraries are the only record of what the build linked
+              # against, and this keeps the release notes from having to pin
+              # versions that later drift (e.g. Homebrew always installs the
+              # latest ICU).
+              {
+                echo "cosyvoice $OS_NAME-$ARCH"
+                echo "variant: audio=$aLower icu=$iLower"
+                echo "commit: ${GITHUB_SHA:-unknown}"
+                echo "runner: $RUNNER_LABEL (${ImageOS:-unknown} ${ImageVersion:-unknown})"
+                # `head` closes the pipe early, so the tool may die with SIGPIPE;
+                # the step runs with `pipefail`, hence the `|| true`. Ask the
+                # configured compiler, not bare `clang`: the Ubuntu job builds
+                # with clang-20 while the image's default `clang` is 18.
+                CLANG_VER=$(${CC:-clang} --version 2>/dev/null | head -n1 || true)
+                CMAKE_VER=$(cmake --version 2>/dev/null | head -n1 || true)
+                echo "compiler: ${CLANG_VER:-unknown}"
+                echo "cmake: ${CMAKE_VER:-unknown}"
+                echo "onnxruntime: $ORT_VERSION (bundled: $( (cd "$DIST_DIR" && ls libonnxruntime*.so* libonnxruntime*.dylib 2>/dev/null | paste -sd ' ' - || true) ))"
+                echo "ggml: not bundled - copy the libggml* libraries from a llama.cpp release built for GGML 1.x"
+                if [ -n "${SIMDE_COMMIT:-}" ]; then
+                  echo "simde: $SIMDE_COMMIT (header-only, statically compiled)"
+                fi
+                echo "notices: LICENSE, THIRD_PARTY_NOTICES.md and licenses/ ship inside this archive"
+                echo
+                if [ "$OS_NAME" = "linux" ]; then
+                  echo "glibc: ${GLIBC_MAX} or newer"
+                  echo "distribution: $(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}" || echo unknown)"
+                  echo
+                  # FFmpeg is linked but never bundled: the 4 shared libraries
+                  # come from the same BtbN tarball the build used, so the
+                  # sonames match on every glibc >= 2.28 system.
+                  case "$(uname -m)" in
+                    aarch64|arm64) FFMPEG_ARCH_HINT=linuxarm64 ;;
+                    *)             FFMPEG_ARCH_HINT=linux64 ;;
+                  esac
+                  if [ "$a" == "FFMPEG" ]; then
+                    echo "ffmpeg: 9.1 (linked, not bundled)"
+                    echo "  download the FFmpeg 9.1 LGPL shared build for ${FFMPEG_ARCH_HINT} from"
+                    echo "  https://github.com/BtbN/FFmpeg-Builds/releases/latest"
+                    echo "  and copy libavcodec.so.63, libavformat.so.63, libavutil.so.61,"
+                    echo "  libswresample.so.7 next to the executables"
+                  else
+                    echo "ffmpeg: not used (miniaudio build)"
+                  fi
+                  if [ "$i" == "ON" ]; then
+                    # ICU is bundled (runtime soname differs per distro release)
+                    ICU_VER=$(sed -n 's/^#define U_ICU_VERSION "\([^"]*\)"/\1/p' "${SHARED_DEPS}/icu/include/unicode/uvernum.h" 2>/dev/null || true)
+                    ICU_BUNDLED=$(cd "$DIST_DIR" && for f in libicu*.so.*; do [ -L "$f" ] || printf '%s ' "$f"; done)
+                    echo "icu: ${ICU_VER:-unknown} (bundled: ${ICU_BUNDLED% })"
+                  else
+                    echo "icu: not used (no_icu build)"
+                  fi
+                  echo
+                  echo "linked sonames:"
+                  # A variant that links neither ICU nor FFmpeg leaves the grep
+                  # with nothing to match; under `set -e -o pipefail` that would
+                  # abort the whole step, so keep the empty result.
+                  LIBS=$(for f in "$DIST_DIR"/*; do
+                    [ -f "$f" ] && [ ! -L "$f" ] || continue
+                    file -b "$f" | grep -q '^ELF' || continue
+                    readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
+                  done | grep -E '^lib(icu|av|sw)' | sort -u || true)
+                  if [ -n "$LIBS" ]; then printf '%s\n' "$LIBS" | sed 's/^/  /'; else echo "  none (this variant links neither ICU nor FFmpeg)"; fi
+                  echo
+                  echo "libstdc++ floor:"
+                  # The glibc floor says nothing about the C++ runtime: the
+                  # GLIBCXX_*/CXXABI_* symbol versions record what the system
+                  # libstdc++.so.6 must provide, and e.g. std::format needs a
+                  # much newer one than the glibc floor implies.
+                  # Record only for now; gate once a release has shown the value.
+                  GLX=$(for f in "$DIST_DIR"/*; do
+                    [ -f "$f" ] && [ ! -L "$f" ] || continue
+                    file -b "$f" | grep -q '^ELF' || continue
+                    readelf -V "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9]+(\.[0-9]+)+'
+                  done | sort -uV | tail -n1 || true)
+                  ABX=$(for f in "$DIST_DIR"/*; do
+                    [ -f "$f" ] && [ ! -L "$f" ] || continue
+                    file -b "$f" | grep -q '^ELF' || continue
+                    readelf -V "$f" 2>/dev/null | grep -oE 'CXXABI_[0-9]+(\.[0-9]+)+'
+                  done | sort -uV | tail -n1 || true)
+                  if [ -n "$GLX$ABX" ]; then
+                    echo "  ${GLX:-none} or newer"
+                    echo "  ${ABX:-none} or newer"
+                  else
+                    echo "  none (no C++ runtime references found)"
+                  fi
                 else
-                  CMAKE_ARGS+=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,@loader_path"
-                               "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath,@loader_path")
-                fi
-                
-                if [ "$f" == "OFF" ]; then CMAKE_ARGS+=("-DCOSYVOICE_NO_FRONTEND=ON"); else CMAKE_ARGS+=("-DCOSYVOICE_NO_FRONTEND=OFF"); fi
-                if [ "$i" == "OFF" ]; then CMAKE_ARGS+=("-DCOSYVOICE_NO_ICU=ON"); else CMAKE_ARGS+=("-DCOSYVOICE_NO_ICU=OFF"); fi
-                if [ "$a" == "NONE" ]; then 
-                  CMAKE_ARGS+=("-DCOSYVOICE_NO_AUDIO=ON")
-                else 
-                  CMAKE_ARGS+=("-DCOSYVOICE_NO_AUDIO=OFF" "-DCOSYVOICE_AUDIO_BACKEND=$a")
-                fi
-                
-                cmake "${CMAKE_ARGS[@]}"
-                cmake --build "$BUILD_DIR" --config Release -j "$CORES"
-                
-                rm -rf "$DIST_DIR"
-                mkdir -p "$DIST_DIR"
-                
-                if [ -d "$BUILD_DIR/bin/Release" ]; then BIN_DIR="$BUILD_DIR/bin/Release"; else BIN_DIR="$BUILD_DIR/bin"; fi
-                if [ -d "$BUILD_DIR/lib/Release" ]; then LIB_DIR="$BUILD_DIR/lib/Release"; else LIB_DIR="$BUILD_DIR/lib"; fi
-                
-                # -a preserves symlinks (e.g. ONNX Runtime's versioned dylib chain)
-                cp -a "$BIN_DIR"/* "$DIST_DIR"/ 2>/dev/null || true
-                cp -a "$LIB_DIR"/* "$DIST_DIR"/ 2>/dev/null || true
-                
-                # Manually ensure ONNX Runtime is copied if Frontend is ON
-                if [ "$f" == "ON" ]; then
-                  rm -f "$DIST_DIR"/libonnxruntime*
-                  cp -a "$SHARED_DEPS"/onnxruntime/lib/libonnxruntime*.so* "$DIST_DIR"/ 2>/dev/null || true
-                  cp -a "$SHARED_DEPS"/onnxruntime/lib/libonnxruntime*.dylib* "$DIST_DIR"/ 2>/dev/null || true
-                  # Drop ONNX Runtime debug-symbol bundles — large, not needed at runtime
-                  find "$DIST_DIR" -name "*.dylib.dSYM" -type d -exec rm -rf {} + 2>/dev/null || true
-                  # Upstream ORT macOS release ships the unversioned dylib as a duplicate real
-                  # file; replace it with a symlink to the versioned one (runtime only uses
-                  # libonnxruntime.1.dylib via its install name)
-                  if [ -f "$DIST_DIR/libonnxruntime.dylib" ] && [ -e "$DIST_DIR/libonnxruntime.1.dylib" ]; then
-                    rm -f "$DIST_DIR/libonnxruntime.dylib"
-                    ln -sfn libonnxruntime.1.dylib "$DIST_DIR/libonnxruntime.dylib"
+                  echo "macos: ${MINOS} or newer"
+                  echo
+                  if [ "$i" == "ON" ]; then
+                    echo "icu: not bundled - install Homebrew icu4c matching the soname below"
+                  else
+                    echo "icu: not used (no_icu build)"
+                  fi
+                  if [ "$a" == "FFMPEG" ]; then
+                    echo "ffmpeg: 9.1 (LGPLv3 shared build, linked but not bundled)"
+                    echo "  https://github.com/ispysoftware/agentdvr-ffmpeg-build/releases/tag/v9.1"
+                    echo "  @rpath/libavcodec.63.dylib, libavformat.63, libavutil.61,"
+                    echo "  libswresample.7 -- resolved, in this order, from:"
+                    echo "    1. the executable's directory: copy libav*.dylib* and"
+                    echo "       libswresample*.dylib* from that zip next to the binaries"
+                    echo "    2. /opt/homebrew/opt/ffmpeg/lib (brew install ffmpeg, 9.x;"
+                    echo "       GPLv3 build, user-provided)"
+                  else
+                    echo "ffmpeg: not used (miniaudio build)"
+                  fi
+                  echo
+                  echo "linked libraries:"
+                  # Empty for variants that link neither ICU nor FFmpeg; `|| true`
+                  # keeps `set -e -o pipefail` from aborting the step.
+                  LIBS=$(for f in "$DIST_DIR"/*; do
+                    [ -f "$f" ] || continue
+                    otool -L "$f" 2>/dev/null | awk 'NR > 1 { print $1 }'
+                  done | grep -E '(^@rpath/lib(avcodec|avformat|avutil|swresample)|/(libicu|libavcodec|libavformat|libavutil|libswresample))' | sort -u || true)
+                  if [ -n "$LIBS" ]; then printf '%s\n' "$LIBS" | sed 's/^/  /'; else echo "  none (this variant links neither ICU nor FFmpeg)"; fi
+                  echo
+                  echo "homebrew packages:"
+                  # Homebrew installs versioned formulae (e.g. icu4c@79), so list
+                  # the installed kegs rather than assuming the plain names. The
+                  # runner has both kegs installed for every variant, so only
+                  # name the ones this archive actually links -- otherwise a
+                  # no_icu/miniaudio artifact claims a dependency it never has.
+                  # FFmpeg is never linked from Homebrew (the linked tree is the
+                  # downloaded LGPL build named above).
+                  PCS=""
+                  if printf '%s\n' "$LIBS" | grep -q '/libicu'; then PCS="icu4c"; fi
+                  if [ -n "$PCS" ]; then
+                    brew list --versions 2>/dev/null | grep -E "^(${PCS})" | sed 's/^/  /' || true
+                  else
+                    echo "  none (this variant links no Homebrew library)"
+                  fi
+                  if [ "$a" == "FFMPEG" ]; then
+                    echo "ffmpeg headers: n9.1 (ffmpeg.org release tarball; the linked build is the LGPL tree above)"
                   fi
                 fi
-                
-                # Clean up specific files
-                find "$DIST_DIR" -name "*.a" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*.lib" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*.exp" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*.pdb" -delete 2>/dev/null || true
-                # GGML is never bundled on any platform — users drop the
-                # libggml* shared libraries from a matching llama.cpp release
-                # into the same directory as the executables.
-                find "$DIST_DIR" -name "*ggml*" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*icu*" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*avcodec*" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*avformat*" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*avutil*" -delete 2>/dev/null || true
-                find "$DIST_DIR" -name "*swresample*" -delete 2>/dev/null || true
+              } > "$DIST_DIR/DEPENDENCIES.txt"
 
-                tar -czf "${ARTIFACT_NAME}.tgz" -C "$DIST_DIR" .
-                
+              # Ship the license texts for everything the archive
+              # redistributes: the project's own license and notices, the
+              # bundled ONNX Runtime binaries (every variant) and ICU (Linux
+              # icu=ON; macOS bundles neither ICU nor FFmpeg), plus the
+              # license files of the statically linked vendor libraries.
+              # Header-only code is compiled into the binaries, so its license
+              # text must ship too: nlohmann/json, KissFFT, the llama.cpp
+              # tokenizer, sse_mathfun and -- on ARM64 only -- SIMDe.
+              mkdir -p "$DIST_DIR/licenses/onnxruntime" "$DIST_DIR/licenses/cpp-httplib" "$DIST_DIR/licenses/pcre2" "$DIST_DIR/licenses/nlohmann/LICENSES"
+              cp LICENSE THIRD_PARTY_NOTICES.md "$DIST_DIR/"
+              cp "$SHARED_DEPS/onnxruntime/LICENSE" "$DIST_DIR/licenses/onnxruntime/"
+              cp "$SHARED_DEPS/onnxruntime/ThirdPartyNotices.txt" "$DIST_DIR/licenses/onnxruntime/"
+              cp vendor/cpp-httplib/LICENSE "$DIST_DIR/licenses/cpp-httplib/"
+              cp vendor/pcre2/LICENCE.md "$DIST_DIR/licenses/pcre2/"
+              # The nlohmann texts live next to json.hpp so they are refreshed
+              # together with the header; the adapted-code texts (KissFFT,
+              # llama.cpp tokenizer, sse_mathfun) live under vendor/licenses/.
+              cp vendor/nlohmann/LICENSE.MIT vendor/nlohmann/LICENSE.dtoa "$DIST_DIR/licenses/nlohmann/"
+              cp -R vendor/nlohmann/LICENSES/* "$DIST_DIR/licenses/nlohmann/LICENSES/"
+              cp -R vendor/licenses/* "$DIST_DIR/licenses/"
+              if [ -n "${SIMDE_INCLUDE_DIR:-}" ]; then
+                mkdir -p "$DIST_DIR/licenses/simde"
+                cp "$SIMDE_INCLUDE_DIR/COPYING" "$DIST_DIR/licenses/simde/"
+              fi
+              if [ "$i" == "ON" ] && [ "$OS_NAME" = "linux" ]; then
+                mkdir -p "$DIST_DIR/licenses/icu"
+                # Both acquisition routes install the license here: the x64
+                # prebuilt tarball and the arm64 source build.
+                cp "$SHARED_DEPS"/icu/share/icu/*/LICENSE "$DIST_DIR/licenses/icu/"
+              fi
+              # Fail the build instead of publishing an archive that silently
+              # lost a required license text.
+              for f in \
+                onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt \
+                cpp-httplib/LICENSE pcre2/LICENCE.md \
+                nlohmann/LICENSE.MIT nlohmann/LICENSE.dtoa \
+                nlohmann/LICENSES/Apache-2.0.txt nlohmann/LICENSES/CC0-1.0.txt \
+                kissfft/COPYING kissfft/LICENSES/BSD-3-Clause \
+                llama.cpp/LICENSE sse_mathfun/zlib.txt; do
+                test -f "$DIST_DIR/licenses/$f" || { echo "::error::missing licenses/$f"; exit 1; }
               done
+              if [ -n "${SIMDE_INCLUDE_DIR:-}" ]; then
+                test -f "$DIST_DIR/licenses/simde/COPYING" || { echo "::error::missing licenses/simde/COPYING"; exit 1; }
+              fi
+              if [ "$i" == "ON" ] && [ "$OS_NAME" = "linux" ]; then
+                test -f "$DIST_DIR/licenses/icu/LICENSE" || { echo "::error::missing licenses/icu/LICENSE"; exit 1; }
+              fi
+
+              # Both Unix platforms use .txz: xz compresses the bundled ICU
+              # CLDR tables and the macOS dylibs ~35% better than gzip, which
+              # is most of the archive growth. macOS /usr/bin/tar is bsdtar
+              # (libarchive) and understands -J.
+              tar -cJf "${ARTIFACT_NAME}.txz" -C "$DIST_DIR" .
+              
             done
           done
 
@@ -290,7 +971,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           files: |
-            *.zip
-            *.tgz
+            *.7z
+            *.txz
           draft: true

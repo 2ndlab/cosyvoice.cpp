@@ -55,7 +55,7 @@ Headers, include via `"tool_common.h"` (or `"tool_common_cosyvoice.h"` for the c
 
 ## UTF-8 rules for tool code
 
-- Save every file that contains non-ASCII characters as UTF-8 with a BOM; pure-ASCII files may omit it.
+- Save every file that MSVC parses (C/C++ sources, headers, `.rc`) as UTF-8 with a BOM when it contains non-ASCII characters; do not add a BOM to files MSVC never parses (CMake, Markdown, YAML). Pure-ASCII files may omit the BOM.
 - Treat every `char*`/`std::string` you receive from `tool_entry` (or a cosyvoice API) as UTF-8. Do not convert with the ANSI codepage.
 - Read interactive console input with `read_line_utf8()` (`tool_common.h`), not `std::getline(std::cin, ...)` directly:
   - **Windows**: reads UTF-16 via `ReadConsoleW` and converts to UTF-8; falls back to `std::getline` when stdin is redirected (redirected input is treated as UTF-8 bytes).
@@ -82,7 +82,7 @@ The project targets C++20, and the core library already follows these idioms —
     ```
 - **String views**: use `std::string_view` for read-only string parameters in library/tool internals; keep `const char*` at the C API boundary (`cosyvoice.h` and friends are C interfaces).
 - **RAII**: prefer `std::unique_ptr` (including the `*_handle` aliases in `tool_common_cosyvoice.h`) and `std::vector` / `std::string` over raw `new`/`delete` / owning raw pointers. The C API `create`/`free` pairs are the exception, since they are part of the C ABI.
-- **Numeric parsing**: use `std::from_chars` for input parsing rather than `strtol` / `strtof` families (see the `COSYVOICE_MAX_WEIGHT_BUFFER_SIZE` handling in `src/cosyvoice-loader.cpp`).
+- **Numeric parsing**: use `std::from_chars` for input parsing rather than `strtol` / `strtof` families (see the `COSYVOICE_MAX_WEIGHT_BUFFER_SIZE` handling in `src/cosyvoice-loader.cpp`). Floating-point `std::from_chars` is a C++23 addition that libc++ only exposes from macOS 26 on, while the artifacts target macOS 14.0, so `parse_float_arg()` in `tools/common/common.cpp` parses through `strtof` and checks the whole argument itself; integer parsing stays on `from_chars`.
 - **Timing**: for elapsed-time measurements use `ggml_time_us()` / `ggml_time_ms()` (`<ggml.h>`) instead of `std::chrono`; they are monotonic and already back the UMA probe and the stage diagnostics. Keep `std::chrono::system_clock` only where wall-clock semantics are required, such as random seed generation.
 - **Idioms**: prefer `nullptr` over `NULL`/`0`, `static_cast`/`reinterpret_cast` over C-style casts, `if` with initializer, structured bindings, and `enum class` over plain `enum` in non-C-API code.
 

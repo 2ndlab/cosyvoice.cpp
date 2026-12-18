@@ -349,11 +349,11 @@ struct dit_sched_config
             for (int i = 0; i != n; ++i)
             {
                 graph_config[i].rebuild = i <= 1
-                    || offset != 0 && i == n_no_cache_steps - 1
-                    || i == n_no_cache_steps
-                    || i == n - 1 && cut_len != 0
-                    || !kv_slidable && i >= n_no_cache_steps;
-                graph_config[i].cache_kv = i >= n_no_cache_steps;
+                    || (offset != 0 && static_cast<uint32_t>(i) == n_no_cache_steps - 1)
+                    || static_cast<uint32_t>(i) == n_no_cache_steps
+                    || (i == n - 1 && cut_len != 0)
+                    || (!kv_slidable && static_cast<uint32_t>(i) >= n_no_cache_steps);
+                graph_config[i].cache_kv = static_cast<uint32_t>(i) >= n_no_cache_steps;
                 graph_config[i].offload = i >= static_cast<int>(o_start) && i < static_cast<int>(o_end);
                 graph_config[i].phys_slot = graph_config[i].cache_kv ? phys_slot_of(i) : 0;
                 graph_config[i].off_group = graph_config[i].offload ? off_group_of(i) : 0;
@@ -361,11 +361,11 @@ struct dit_sched_config
                     && (i == static_cast<int>(o_start) || off_group_of(i - 1) != off_group_of(i));
                 graph_config[i].store = graph_config[i].offload
                     && (i == static_cast<int>(o_end) - 1 || off_group_of(i + 1) != off_group_of(i));
-                graph_config[i].mask = i < n_no_cache_steps && offset != 0;
+                graph_config[i].mask = static_cast<uint32_t>(i) < n_no_cache_steps && offset != 0;
                 graph_config[i].cut_len = i == n - 1 && offset == 0 ? cut_len : 0;
-                if (i == n_no_cache_steps - 1 && offset != 0)
+                if (static_cast<uint32_t>(i) == n_no_cache_steps - 1 && offset != 0)
                     graph_config[i].cut_len = offset;
-                graph_config[i].slice = offset != 0 && n_no_cache_steps != 0 && i == n_no_cache_steps;
+                graph_config[i].slice = offset != 0 && n_no_cache_steps != 0 && static_cast<uint32_t>(i) == n_no_cache_steps;
                 graph_config[i].slide = kv_slidable && graph_config[i].cache_kv && i != n - 1
                     && phys_slot_of(i + 1) == graph_config[i].phys_slot + 1;
             }
@@ -460,8 +460,6 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     auto& sched = worker->sched;
     auto& flow = cv3_shared->flow;
     auto& hift = cv3_shared->hift;
-    auto& batch_buffer = worker->batch_buffer;
-    auto& prompt_crc32 = worker->prompt_crc32;
     auto& ctx0 = worker->ctx0;
     auto& ctx1 = cv3_worker->ctx1;
     auto& backend = worker->backend;
@@ -539,14 +537,14 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     // with absolute mel positions. Otherwise the KV-cache path feeds only the new
     // frames and the mask has to stay chunk-relative.
     const bool absolute_dit_coords = !(streaming
-        && flow.decoder.diffusion_steps == params.dit_kv_fixed_slots + params.dit_kv_offloadable_slots
+        && static_cast<uint32_t>(flow.decoder.diffusion_steps) == params.dit_kv_fixed_slots + params.dit_kv_offloadable_slots
         && worker->offset != 0);
     uint32_t noise_len = static_cast<uint32_t>(ggml_nelements(ditctx.x));
     uint32_t noise_req = noise_len;
     int64_t full_len;
     if (streaming)
     {
-        if (flow.decoder.diffusion_steps == params.dit_kv_fixed_slots + params.dit_kv_offloadable_slots)
+        if (static_cast<uint32_t>(flow.decoder.diffusion_steps) == params.dit_kv_fixed_slots + params.dit_kv_offloadable_slots)
         {
             full_len = worker->offset + seq_len;
             noise_req = static_cast<uint32_t>(full_len * ditctx.x->ne[0]);
@@ -783,7 +781,7 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
             auto scale_node = feat->src[1];
             GGML_ASSERT(scale_node->op == GGML_OP_SCALE);
             // Match the rebuild branch, which advances this iteration to step + 1.
-            auto [t, dt] = flow.decoder.get_t_and_dt(ctx0.get(), step + 1);
+            auto [t, dt] = flow.decoder.get_t_and_dt(step + 1);
             reinterpret_cast<float*>(t_leaf->op_params)[op_caps.fill ? 0 : 1] = t;
             reinterpret_cast<float*>(scale_node->op_params)[0] = dt;
 
@@ -933,7 +931,7 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
     worker->wav_offset += result->length;
     worker->stage_round.hift_ms += hift_mark.elapsed_ms();
 
-    static const bool log_phase = std::getenv("COSYVOICE_HIFT_PHASE_LOG") != nullptr;
+    static const bool log_phase = get_env_var("COSYVOICE_HIFT_PHASE_LOG").has_value();
     if (log_phase && streaming)
     {
         const auto buf = format_pooled(
@@ -946,7 +944,7 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
 
     // Debug aid: append this call's new mel frames so the chunked mel sequence
     // can be checked for continuity across streaming joins.
-    static const char* dump_mel_path = std::getenv("COSYVOICE_DUMP_MEL");
+    static const auto dump_mel_path = get_env_var("COSYVOICE_DUMP_MEL");
     if (dump_mel_path && mel_tensor)
     {
         const auto dim = mel_tensor->ne[0];
@@ -956,7 +954,7 @@ bool cosyvoice_model_3::token2wav_ext(const int* token_ids, uint32_t n_tokens, f
         ggml_backend_tensor_get(mel_tensor, buffer.data(),
             static_cast<size_t>((total - n_new) * dim) * sizeof(float), buffer.size() * sizeof(float));
         const uint32_t header[2] = { static_cast<uint32_t>(n_new), static_cast<uint32_t>(dim) };
-        auto out = open_ofstream_utf8(dump_mel_path, std::ios::binary | std::ios::app);
+        auto out = open_ofstream_utf8(dump_mel_path->c_str(), std::ios::binary | std::ios::app);
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
         out.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size() * sizeof(float)));
     }

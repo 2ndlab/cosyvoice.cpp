@@ -55,7 +55,7 @@ target_include_directories(my-tool PRIVATE ../include)
 
 ## 工具代码的 UTF-8 规则
 
-- 任何包含非 ASCII 字符的文件都必须保存为带 BOM 的 UTF-8；纯 ASCII 文件可加可不加。
+- MSVC 会解析的文件（C/C++ 源码、头文件、`.rc`）在包含非 ASCII 字符时必须保存为带 BOM 的 UTF-8；MSVC 不解析的文件（CMake、Markdown、YAML）不要加 BOM。纯 ASCII 文件可加可不加。
 - 把从 `tool_entry`（或某个 cosyvoice API）收到的每个 `char*`/`std::string` 都当作 UTF-8。不要用 ANSI 代码页做任何转换。
 - 交互式控制台输入使用 `read_line_utf8()`（`tool_common.h`），不要直接 `std::getline(std::cin, ...)`：
   - **Windows**：通过 `ReadConsoleW` 读取 UTF-16 并转换为 UTF-8；stdin 被重定向时回退到 `std::getline`（重定向输入按 UTF-8 字节处理）。
@@ -82,7 +82,7 @@ target_include_directories(my-tool PRIVATE ../include)
     ```
 - **字符串视图**：库/工具内部只读字符串参数用 `std::string_view`；C API 边界（`cosyvoice.h` 等为 C 接口）保持 `const char*`。
 - **RAII**：优先使用 `std::unique_ptr`（含 `tool_common_cosyvoice.h` 中的 `*_handle` 别名）和 `std::vector` / `std::string`，避免裸 `new`/`delete` 与拥有型裸指针。C API 的 `create`/`free` 配对属于 C ABI 的一部分，属例外。
-- **数字解析**：输入解析用 `std::from_chars`，避免 `strtol` / `strtof` 家族（参考 `src/cosyvoice-loader.cpp` 中 `COSYVOICE_MAX_WEIGHT_BUFFER_SIZE` 的处理）。
+- **数字解析**：输入解析用 `std::from_chars`，避免 `strtol` / `strtof` 家族（参考 `src/cosyvoice-loader.cpp` 中 `COSYVOICE_MAX_WEIGHT_BUFFER_SIZE` 的处理）。浮点 `std::from_chars` 是 C++23 才加入的设施，libc++ 直到 macOS 26 才提供，而产物面向 macOS 14.0，因此 `tools/common/common.cpp` 的 `parse_float_arg()` 改用 `strtof` 并自行校验整串；整数解析仍用 `from_chars`。
 - **计时**：测量耗时优先使用 `ggml_time_us()` / `ggml_time_ms()`（`<ggml.h>`），不要用 `std::chrono`；它们单调，且已用于 UMA probe 与阶段耗时诊断。仅在有墙钟语义时（如随机种子）才用 `std::chrono::system_clock`。
 - **惯用法**：优先 `nullptr` 而非 `NULL`/`0`，`static_cast`/`reinterpret_cast` 而非 C 风格强转，善用 if-初始化语句、结构化绑定，非 C API 代码用 `enum class` 而非普通 `enum`。
 
