@@ -204,6 +204,24 @@ saved <prefix>_stream.wav / <prefix>_ns.wav
   attends over chunks while streaming), so this is a regression baseline rather
   than a pass/fail threshold.
 
+### DiT KV cache overrides
+
+These opt-in environment variables override the DiT KV cache settings for a
+single `test-tts-stream` run without changing model defaults:
+
+| Variable | Field |
+|---|---|
+| `COSYVOICE_TEST_DIT_KV_FIXED` | `dit_kv_fixed_slots` |
+| `COSYVOICE_TEST_DIT_KV_OFFLOAD` | `dit_kv_offloadable_slots` |
+| `COSYVOICE_TEST_DIT_KV_ACTUAL_FIXED` | `dit_kv_actual_fixed_slots` |
+| `COSYVOICE_TEST_DIT_KV_ACTUAL_OFFLOAD` | `dit_kv_actual_offloadable_slots` |
+| `COSYVOICE_TEST_DIT_KV_LEN` | `dit_kv_cache_length` |
+| `COSYVOICE_TEST_DIT_KV_TYPE` | `dit_kv_cache_type` (single type only: `f32`, `f16`, `bf16`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`) |
+
+Values are read with `get_env_var()` and parsed with `std::from_chars`; unset
+variables keep the default, and invalid values are ignored with a warning. The
+non-streaming reference does not use the DiT KV cache.
+
 ### Examples
 
 ```sh
@@ -331,11 +349,13 @@ environment (or disables the pool); run with `disabled` to verify that
 `COSYVOICE_MEMORY_POOL_BYTES_DISABLED` initializes with the system allocator.
 All modes consume the one-time initialization.
 
-Run the `late` mode without `COSYVOICE_MEMORY_POOL_BYTES` set: with the runtime
-uninitialized, only the environment can supply a pool size. The `zero` mode can
-also be run with the variable set to `0`, a byte count, or an invalid value to
-check the fallback behavior. The `disabled` mode can be run with the variable
-set to a byte count to check that `memory_pool_bytes` still wins.
+Run the `late` mode to verify that pooled allocations made before runtime
+initialization prevent a later pool setup; `COSYVOICE_MEMORY_POOL_BYTES` is read
+only during `cosyvoice_init_runtime()` and is not applied on first pooled
+allocation. The `zero` mode can also be run with the variable set to `0`, a byte
+count, or an invalid value to check the fallback behavior. The `disabled` mode
+can be run with the variable set to a byte count to check that
+`memory_pool_bytes` still wins.
 
 ```sh
 build/bin/test-memory-pool
